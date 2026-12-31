@@ -434,6 +434,20 @@ jobs:
             sleep 6
             shot g1-launcher-with-files
             ui_text g1
+            # the launcher can open with a news/update popup over it (a version banner with a
+            # 'Later' button). It hides the game-folder row, so a run that read the screen with
+            # the popup up skipped the folder picker and never launched the game. Dismiss it and
+            # re-read before deciding anything about the folder.
+            for K in 1 2 3; do
+              if ui_tap g1 "later"; then
+                echo "- a news/update popup was over the launcher; tapped 'Later' and re-read the screen" >> "$R"
+                sleep 3
+                shot g1b-launcher
+                ui_text g1
+              else
+                break
+              fi
+            done
             echo "- app shared_prefs: $(adb shell run-as "$PKG" ls -la shared_prefs 2>&1 | tr -d '\r' | tr '\n' ' ')" >> "$R"
             for f in $(adb shell run-as "$PKG" ls shared_prefs 2>/dev/null | tr -d '\r'); do
               echo "- shared_prefs/$f contents: $(adb shell run-as "$PKG" cat "shared_prefs/$f" 2>&1 | tr -d '\r' | tr '\n' ' ')" >> "$R"
