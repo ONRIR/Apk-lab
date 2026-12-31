@@ -42,11 +42,24 @@ on:
         required: false
         default: "false"
 
+      game_url:
+        description: "Optional: URL of a game-data archive (7z or zip). When set, the run extracts it, pushes it into the emulator, drives the app's folder picker and launches the game instead of the tap modes."
+        required: false
+        default: ""
+      game_expected_bytes:
+        description: "Optional: exact size of the game archive in bytes; the download stage fails when the file does not match."
+        required: false
+        default: ""
+      game_launch_seconds:
+        description: "When game_url is set: how long to watch the screen after Launch Game, in seconds (one screenshot every 5s)."
+        required: false
+        default: "150"
+
 jobs:
   test:
     # fixed image, not a moving label
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 150
     steps:
       - name: 0. Prepare the report
         env:
@@ -154,6 +167,57 @@ jobs:
             echo "- STAGE apk integrity: hash logged only, NOT verified (custom apk_url, so no pin applies)" >> "$R"
             echo "  What this proves: nothing about the file's origin. Only the sha256 and the signer above were recorded." >> "$R"
           fi
+
+      - name: 2b. Fetch and extract the game data (only when game_url is set)
+        if: ${{ inputs.game_url != '' }}
+        env:
+          GAME_URL: ${{ inputs.game_url }}
+          GAME_BYTES: ${{ inputs.game_expected_bytes || '' }}
+        run: |
+          set -uo pipefail
+          R=apk-test-run/report.md
+          echo "- STAGE game-download: fetching the game archive" >> "$R"
+          CODE=$(curl -sSL --retry 0 -o game.7z -w '%{http_code}' "$GAME_URL" 2>/dev/null || echo 000)
+          SZ=$(stat -c %s game.7z 2>/dev/null || echo 0)
+          echo "- game archive: http $CODE, $SZ bytes (expected: ${GAME_BYTES:-not specified})" >> "$R"
+          case "$CODE" in
+            403|404|410)
+              echo "- STAGE game-download: **FAILED** - the link answered HTTP $CODE, which means the token has expired. The same URL was not retried." >> "$R"
+              echo "- RESULT: FAIL (stage: game-download)" >> "$R"; cat "$R"; exit 1 ;;
+          esac
+          if [ "$CODE" != "200" ]; then
+            echo "- STAGE game-download: **FAILED** - the link answered HTTP $CODE" >> "$R"
+            echo "- RESULT: FAIL (stage: game-download)" >> "$R"; cat "$R"; exit 1
+          fi
+          if [ -n "${GAME_BYTES:-}" ] && [ "$SZ" != "$GAME_BYTES" ]; then
+            echo "- STAGE game-download: **FAILED** - downloaded $SZ bytes, expected $GAME_BYTES" >> "$R"
+            echo "- RESULT: FAIL (stage: game-download)" >> "$R"; cat "$R"; exit 1
+          fi
+          echo "- STAGE game-download: ok - $SZ bytes on disk" >> "$R"
+          command -v 7z >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full; }
+          rm -rf gamedata && mkdir -p gamedata
+          T0=$SECONDS
+          if ! 7z x -y -ogamedata game.7z > extract.log 2>&1; then
+            echo "- STAGE game-extract: **FAILED** - 7z exited non-zero; last lines: $(tail -5 extract.log | tr '\n' ' ')" >> "$R"
+            echo "- RESULT: FAIL (stage: game-extract)" >> "$R"; cat "$R"; exit 1
+          fi
+          echo "- STAGE game-extract: ok in $((SECONDS-T0))s - $(find gamedata -type f | wc -l) files, $(du -sh gamedata | cut -f1) on disk" >> "$R"
+          {
+            echo "## Extracted game data"
+            echo '```'
+            echo "top level: $(ls -1 gamedata | head -5 | tr '\n' ' ')"
+            echo "files: $(find gamedata -type f | wc -l), bytes: $(du -sb gamedata | cut -f1)"
+            echo "count of .big files: $(find gamedata -type f -iname '*.big' | wc -l)"
+            echo "first 12 .big files (name size):"
+            find gamedata -type f -iname '*.big' -printf '%f %s\n' | sort | head -12
+            echo "largest 8 files:"
+            find gamedata -type f -printf '%s %p\n' | sort -rn | head -8
+            echo '```'
+          } >> "$R"
+          { echo "directories:"; find gamedata -maxdepth 3 -type d; echo "big files:"; find gamedata -type f -iname '*.big' -printf '%p %s\n'; } > gamedata-layout.txt
+          cp gamedata-layout.txt apk-test-run/ 2>/dev/null || true
+          rm -f game.7z
+          cat "$R"
 
       - name: 3. Write the test script
         run: |
@@ -300,6 +364,123 @@ jobs:
           fi
           st launch "ok ($(grep -m1 TotalTime "$OUT/launch.log" | tr -d '\r'))"
 
+          # ---- GAME MODE: push the game files, point the app at them, launch the game ----
+          if [ "${GAME_MODE:-false}" = "true" ]; then
+            GD="$WS/gamedata"
+            shot(){ adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
+            ui_text(){ dump "$OUT/ui-$1.xml"; echo "- screen $1 text: $(python3 "$WS/ui.py" text "$OUT/ui-$1.xml")" >> "$R"; }
+            ui_tap(){ C=$(python3 "$WS/ui.py" tap "$OUT/ui-$1.xml" "$2"); [ -n "$C" ] || return 1; adb shell input tap $C >/dev/null 2>&1; echo "- tapped '$2' at $C on screen $1" >> "$R"; return 0; }
+
+            if [ ! -d "$GD" ]; then
+              st game-push "**FAILED** - the extracted game data directory $GD does not exist on the runner"
+              finish game-push
+            fi
+            GBYTES=$(du -sb "$GD" | cut -f1)
+            echo "- game data on the runner: $GD, $GBYTES bytes, $(find "$GD" -type f | wc -l) files" >> "$R"
+            echo "- emulator storage before the push: $(adb shell df -h /data 2>/dev/null | tail -1 | tr -d '\r')" >> "$R"
+            DEST=/sdcard/Download/GeneralsZH
+            adb shell mkdir -p "$DEST" >/dev/null 2>&1
+            T0=$SECONDS
+            adb push "$GD/." "$DEST/" > "$OUT/game-push.log" 2>&1
+            RC=$?
+            PUSHED=$(adb shell "find $DEST -type f 2>/dev/null | wc -l" | tr -d '\r')
+            echo "- adb push exit $RC after $((SECONDS-T0))s; files now under $DEST on the device: $PUSHED" >> "$R"
+            echo "- emulator storage after the push: $(adb shell df -h /data 2>/dev/null | tail -1 | tr -d '\r')" >> "$R"
+            if [ $RC -ne 0 ]; then
+              echo "- adb push output (last 5 lines): $(tail -5 "$OUT/game-push.log" | tr '\n' ' ')" >> "$R"
+              st game-push "**FAILED** - adb push exited $RC after $((SECONDS-T0))s ($PUSHED files landed)"
+              adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+              finish game-push
+            fi
+            st game-push "ok - $PUSHED files ($GBYTES bytes on the runner) pushed to $DEST in $((SECONDS-T0))s"
+
+            # relaunch the app with the files present
+            adb shell am force-stop "$PKG" >/dev/null 2>&1
+            adb logcat -c || true
+            adb shell am start -W -n "$COMP" > "$OUT/game-relaunch.log" 2>&1
+            sleep 6
+            shot g1-launcher-with-files
+            ui_text g1
+            if grep -qi 'not set' "$OUT/ui-g1.xml"; then
+              echo "- the launcher still reports the game folder as not set, so the folder picker has to be driven" >> "$R"
+              if ui_tap g1 "select game folder"; then sleep 5; shot g2-picker; ui_text g2; else echo "- no 'Select Game Folder' control was found on the launcher screen" >> "$R"; fi
+            else
+              echo "- the launcher no longer shows 'not set' after the push, so no picker was needed" >> "$R"
+            fi
+
+            # drive the folder picker: 10 steps, each one action, highest-priority match first
+            S=0
+            while [ $S -lt 10 ]; do
+              S=$((S+1))
+              dump "$OUT/ui-pick-$S.xml"
+              [ -s "$OUT/ui-pick-$S.xml" ] || { echo "- picker step $S: no UI dump, stopping the picker walk" >> "$R"; break; }
+              P=$(python3 "$WS/ui.py" pkg "$OUT/ui-pick-$S.xml")
+              echo "- picker step $S text: $(python3 "$WS/ui.py" text "$OUT/ui-pick-$S.xml") (ui package: ${P:-unknown})" >> "$R"
+              if [ "$P" = "$PKG" ] && ! python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "use this folder"; then
+                echo "- picker step $S: back in the app, so the picker walk ends" >> "$R"
+                break
+              fi
+              if python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "use this folder"; then
+                ui_tap "pick-$S" "use this folder" || true
+              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "generalszh"; then
+                ui_tap "pick-$S" "generalszh" || true
+              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "download"; then
+                ui_tap "pick-$S" "download" || true
+              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "show roots"; then
+                ui_tap "pick-$S" "show roots" || true
+              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "allow"; then
+                ui_tap "pick-$S" "allow" || true
+              else
+                echo "- picker step $S: none of the expected controls (Use this folder / GeneralsZH / Download / Show roots / Allow) is on screen, stopping" >> "$R"
+                break
+              fi
+              sleep 4
+              shot "g-pick-$S"
+            done
+            sleep 4
+            shot g3-after-picker
+            ui_text g3
+
+            # launch the game and watch it
+            if ui_tap g3 "launch game"; then :; elif ui_tap g1 "launch game"; then :; else echo "- no 'Launch Game' control found, so nothing was pressed" >> "$R"; fi
+            echo "- watching the screen for ${GAME_LAUNCH_SECONDS}s after Launch Game, one screenshot every 5s" >> "$R"
+            N=0
+            END=$((SECONDS+GAME_LAUNCH_SECONDS))
+            while [ $SECONDS -lt $END ]; do
+              N=$((N+1))
+              sleep 5
+              shot "g-launch-$N"
+              if [ $((N % 3)) -eq 0 ]; then
+                dump "$OUT/ui-launch-$N.xml"
+                echo "- launch sample $N text: $(python3 "$WS/ui.py" text "$OUT/ui-launch-$N.xml")" >> "$R"
+                if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "skirmish"; then ui_tap "launch-$N" "skirmish" || true; fi
+                if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "single player"; then ui_tap "launch-$N" "single player" || true; fi
+                if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "continue"; then ui_tap "launch-$N" "continue" || true; fi
+              fi
+              PIDN=$(adb shell pidof "$PKG" | tr -d '\r')
+              if [ -z "$PIDN" ]; then echo "- launch sample $N: the app process is gone (pid empty)" >> "$R"; break; fi
+            done
+            st game-launch "ok - $N screenshots taken after Launch Game (g-launch-1..$N.png), process $(adb shell pidof "$PKG" | tr -d '\r') at the end"
+            adb exec-out screencap -p > "$OUT/3-final.png" 2>/dev/null || true
+            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+            HITS=$(grep -nE "FATAL EXCEPTION|ANR in |Fatal signal" "$OUT/logcat.txt" 2>/dev/null | head -10)
+            if [ -n "$HITS" ]; then
+              st crash "**FAILED** - crash or ANR found in logcat:"
+              printf '%s\n' "$HITS" >> "$R"
+              finish crash-or-ANR
+            fi
+            st crash "ok - no FATAL EXCEPTION, ANR or fatal signal in logcat during the game window"
+            printf -- "- RESULT: COMPLETED (game walkthrough: boot, install, launch, %s game files pushed, %s screenshots, no crash/ANR)\n" "$PUSHED" "$N" >> "$R"
+            echo "" >> "$R"
+            echo "## Limits of this report" >> "$R"
+            echo "- The screenshots are what was on screen at the sampled moments only; a black frame is reported as a black frame, not explained." >> "$R"
+            echo "- Taps in the picker and in the game are sent by matching on-screen text. A tap that found no matching control was skipped and the report says so." >> "$R"
+            echo "- The logcat check catches app-level crashes, ANRs and native fatal signals in the buffer during the window only." >> "$R"
+            echo
+            cat "$R"
+            exit 0
+          fi
+
           # ---- TWO MODES ----
           # walkthrough (TAPS given): frames after launch, then each tap with a screenshot; never a pass/fail call
           # verify (no TAPS): settle the screen, tap the first clickable element, require a change
@@ -425,6 +606,79 @@ jobs:
           echo
           cat "$R"
           TESTSCRIPT
+          cat > ui.py <<'UISCRIPT'
+          #!/usr/bin/env python3
+          """Tiny helper over a uiautomator dump: text, tap target, package, presence."""
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+
+          def nodes(path):
+              try:
+                  return list(ET.parse(path).getroot().iter("node"))
+              except Exception:
+                  return []
+
+
+          def label(n):
+              return ((n.get("text") or "").strip() + " " + (n.get("content-desc") or "").strip()).strip()
+
+
+          def bounds(n):
+              m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.get("bounds") or "")
+              if not m:
+                  return None
+              x1, y1, x2, y2 = map(int, m.groups())
+              if x2 <= x1 or y2 <= y1:
+                  return None
+              return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+          def main():
+              if len(sys.argv) < 3:
+                  print("usage: ui.py text|tap|pkg|has <dump.xml> [pattern]")
+                  return 2
+              cmd, path = sys.argv[1], sys.argv[2]
+              ns = nodes(path)
+              if cmd == "text":
+                  seen = []
+                  for n in ns:
+                      s = label(n)
+                      if s and s not in seen:
+                          seen.append(s)
+                  print(" | ".join(seen[:30]) if seen else "(no text nodes)")
+                  return 0
+              if cmd == "pkg":
+                  for n in ns:
+                      p = n.get("package")
+                      if p:
+                          print(p)
+                          return 0
+                  return 0
+              pat = (sys.argv[3] if len(sys.argv) > 3 else "").lower()
+              if cmd == "has":
+                  for n in ns:
+                      if pat in label(n).lower():
+                          print("yes")
+                          return 0
+                  return 1
+              if cmd == "tap":
+                  for n in ns:
+                      if pat in label(n).lower():
+                          b = bounds(n)
+                          if b:
+                              print("%d %d" % b)
+                              return 0
+                  return 1
+              return 2
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          UISCRIPT
+          python3 -c "import py_compile;py_compile.compile('ui.py',doraise=True)" && echo "ui.py written and compiles"
+
           bash -n run-test.sh
           echo "run-test.sh written and syntax-checked"
 
@@ -437,6 +691,8 @@ jobs:
           TAPS: ${{ inputs.taps || '' }}
           REPACKAGE: ${{ inputs.repackage || 'false' }}
           FRAMES: ${{ inputs.frames || '5' }}
+          GAME_MODE: ${{ inputs.game_url != '' }}
+          GAME_LAUNCH_SECONDS: ${{ inputs.game_launch_seconds || '150' }}
           APK_URL: ${{ inputs.apk_url || 'https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk' }}
           PIN_URL: "https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk"
           PIN_CERT_SHA256: "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
@@ -448,7 +704,7 @@ jobs:
           disable-animations: true
           emulator-options: >-
             -no-window -no-snapshot-load -no-snapshot-save -no-audio -no-boot-anim
-            -gpu swiftshader_indirect -memory 3072 -cores 2
+            -gpu swiftshader_indirect -memory 4096 -cores 2
           script: bash run-test.sh
 
       - name: 5. Finalise the report when the run died early
