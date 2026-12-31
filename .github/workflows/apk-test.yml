@@ -746,11 +746,11 @@ jobs:
                     shot "g-m$MAPI-row"
                     adb shell input tap 1968 454; sleep 8
                     shot "g-m$MAPI-setup"
-                    adb shell input tap 1412 223; sleep 4; adb shell input tap 1412 299; sleep 4
-                    adb shell input tap 1640 223; sleep 4; adb shell input tap 1640 300; sleep 4
-                    for RY in 303 343 383 423 463 503; do
+                    adb shell input tap 1412 222; sleep 4; adb shell input tap 1412 298; sleep 4
+                    adb shell input tap 1640 222; sleep 4; adb shell input tap 1640 299; sleep 4
+                    for RY in 306 348 390 432 474 516; do
                       adb shell input tap 560 $RY; sleep 4
-                      adb shell input tap 560 $((RY+113)); sleep 4
+                      adb shell input tap 560 $((RY+110)); sleep 4
                     done
                     shot "g-m$MAPI-seats"
                     adb shell input tap 529 956; sleep 12
@@ -788,6 +788,26 @@ jobs:
                       wait:*)
                         echo "- blind wait ${item#wait:}s (no tap)" >> "$R"
                         sleep "${item#wait:}"
+                        continue ;;
+                      key:*|swipe:*)
+                        B=$((B+1))
+                        BKIND=${item%%:*}
+                        BREST=${item#*:}
+                        BW=${BREST##*:}
+                        BBODY=${BREST%:*}
+                        if [ "$BKIND" = "key" ]; then
+                          adb shell input keyevent "$BBODY" >/dev/null 2>&1
+                          echo "- blind key $B: keyevent $BBODY, then waiting ${BW}s" >> "$R"
+                        else
+                          SX1=${BBODY%%,*}; BR1=${BBODY#*,}
+                          SY1=${BR1%%,*}; BR1=${BR1#*,}
+                          SX2=${BR1%%,*}; BR1=${BR1#*,}
+                          SY2=${BR1%%,*}; SD=${BR1#*,}
+                          adb shell input swipe "$SX1" "$SY1" "$SX2" "$SY2" "$SD" >/dev/null 2>&1
+                          echo "- blind swipe $B: $SX1,$SY1 to $SX2,$SY2 in ${SD}ms, then waiting ${BW}s" >> "$R"
+                        fi
+                        sleep "$BW"
+                        shot "g-blind-$B"
                         continue ;;
                       clock:*)
                         # everything after this point is inside the match: the clock has to be
