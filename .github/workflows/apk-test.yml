@@ -748,9 +748,16 @@ jobs:
                     shot "g-m$MAPI-setup"
                     adb shell input tap 1412 222; sleep 4; adb shell input tap 1412 298; sleep 4
                     adb shell input tap 1640 222; sleep 4; adb shell input tap 1640 299; sleep 4
-                    for RY in 306 348 390 432 474 516; do
+                    # rows 3-6 open their Players list downward (+109 to Easy Army);
+                    # rows 7 and 8 sit near the dialog's bottom edge, so the engine draws
+                    # that list shifted up and Easy Army is only +30 below the cell
+                    for RY in 306 348 390 432; do
                       adb shell input tap 560 $RY; sleep 4
-                      adb shell input tap 560 $((RY+110)); sleep 4
+                      adb shell input tap 560 $((RY+109)); sleep 4
+                    done
+                    for RY in 474 516; do
+                      adb shell input tap 560 $RY; sleep 4
+                      adb shell input tap 560 $((RY+30)); sleep 4
                     done
                     shot "g-m$MAPI-seats"
                     adb shell input tap 529 956; sleep 12
