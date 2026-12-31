@@ -253,6 +253,10 @@ jobs:
           echo "- emulator abilist: $(adb shell getprop ro.product.cpu.abilist | tr -d '\r')" >> "$R"
           echo "- native bridge: $(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')" >> "$R"
           echo "- translation libs on device: $(adb shell 'ls /system/lib64/libndk_translation* /system/lib/libndk_translation* /system/lib64/libhoudini* 2>/dev/null' | tr '\n' ' ' | tr -d '\r')" >> "$R"
+          # The launcher ANRs under the game's software rendering and its dialog steals the screen.
+          adb shell settings put global hide_error_dialogs 1 >/dev/null 2>&1
+          adb shell settings put secure anr_show_background 0 >/dev/null 2>&1
+          echo "- error dialogs suppressed: hide_error_dialogs=$(adb shell settings get global hide_error_dialogs | tr -d '\r'), anr_show_background=$(adb shell settings get secure anr_show_background | tr -d '\r')" >> "$R"
 
           # ---- APK file: absolute path, never the working directory ----
           if [ ! -f "$APK" ]; then
