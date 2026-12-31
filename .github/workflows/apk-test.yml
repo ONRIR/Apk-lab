@@ -787,6 +787,45 @@ jobs:
                 fi
                 if [ $N -eq 6 ] && [ -n "${BLIND_SEQ:-}" ] && [ -z "${MAP_PLAN:-}" ]; then
                   echo "- blind sequence, no screen reading: ${BLIND_SEQ}" >> "$R"
+                  MTDEV=""
+                  for d in $(adb shell 'ls /dev/input/event*' 2>/dev/null | tr -d '\r'); do
+                    if adb shell getevent -pl "$d" 2>/dev/null | grep -q ABS_MT_POSITION_X; then MTDEV=$d; break; fi
+                  done
+                  echo "- multi-touch device: ${MTDEV:-none found}" >> "$R"
+                  if [ -n "$MTDEV" ]; then
+                    printf '%s\n' \
+                      '#!/system/bin/sh' \
+                      '# two-finger drag. args: device x1 y1 x2 y2 offx offy steps' \
+                      '# finger 1 travels (x1,y1)->(x2,y2); finger 2 follows the same path shifted by offx,offy' \
+                      'D=$1; X1=$2; Y1=$3; X2=$4; Y2=$5; OX=$6; OY=$7; N=${8:-10}' \
+                      'se(){ sendevent "$D" "$1" "$2" "$3"; }' \
+                      'se 3 47 0; se 3 57 11; se 3 53 $X1; se 3 54 $Y1; se 3 58 60' \
+                      'se 3 47 1; se 3 57 12; se 3 53 $((X1+OX)); se 3 54 $((Y1+OY)); se 3 58 60' \
+                      'se 0 0 0' \
+                      'i=0' \
+                      'while [ $i -lt $N ]; do' \
+                      'i=$((i+1))' \
+                      'AX=$((X1 + (X2-X1)*i/N)); AY=$((Y1 + (Y2-Y1)*i/N))' \
+                      'se 3 47 0; se 3 53 $AX; se 3 54 $AY' \
+                      'se 3 47 1; se 3 53 $((AX+OX)); se 3 54 $((AY+OY))' \
+                      'se 0 0 0' \
+                      'done' \
+                      'se 3 47 0; se 3 57 -1' \
+                      'se 3 47 1; se 3 57 -1' \
+                      'se 0 0 0' \
+                      > /tmp/mt.sh
+                    adb push /tmp/mt.sh /data/local/tmp/mt.sh >/dev/null 2>&1 || true
+                    adb shell chmod 755 /data/local/tmp/mt.sh >/dev/null 2>&1 || true
+                    SVPERM=$(adb shell "sendevent $MTDEV 0 0 0" 2>&1 | tr -d '\r')
+                    echo "- sendevent probe on $MTDEV: ${SVPERM:-no error}" >> "$R"
+                    case "$SVPERM" in
+                      *denied*|*ermission*)
+                        adb root >/dev/null 2>&1 || true
+                        adb wait-for-device || true
+                        SVPERM2=$(adb shell "sendevent $MTDEV 0 0 0" 2>&1 | tr -d '\r')
+                        echo "- after adb root: ${SVPERM2:-no error}" >> "$R" ;;
+                    esac
+                  fi
                   B=0
                   MATCHVERDICT="live match NOT verified (the sequence carried no clock check)"
                   for item in $BLIND_SEQ; do
@@ -794,6 +833,38 @@ jobs:
                       wait:*)
                         echo "- blind wait ${item#wait:}s (no tap)" >> "$R"
                         sleep "${item#wait:}"
+                        continue ;;
+                      mt:*)
+                        B=$((B+1))
+                        BREST=${item#mt:}
+                        BW=${BREST##*:}
+                        BBODY=${BREST%:*}
+                        MX1=${BBODY%%,*}; MR=${BBODY#*,}
+                        MY1=${MR%%,*}; MR=${MR#*,}
+                        MX2=${MR%%,*}; MR=${MR#*,}
+                        MY2=${MR%%,*}; MR=${MR#*,}
+                        MOX=${MR%%,*}; MR=${MR#*,}
+                        MOY=${MR%%,*}; MN=${MR#*,}
+                        if [ -z "$MTDEV" ]; then
+                          echo "- blind multi-touch $B skipped: no multi-touch device, then waiting ${BW}s" >> "$R"
+                        else
+                          MTLOG=$(adb shell "sh /data/local/tmp/mt.sh $MTDEV $MX1 $MY1 $MX2 $MY2 $MOX $MOY $MN" 2>&1 | tr -d '\r')
+                          echo "- blind multi-touch $B: fingers from $MX1,$MY1 to $MX2,$MY2 offset $MOX,$MOY in $MN steps${MTLOG:+ [device said: $MTLOG]}, then waiting ${BW}s" >> "$R"
+                        fi
+                        sleep "$BW"
+                        shot "g-blind-$B"
+                        continue ;;
+                      hold:*)
+                        B=$((B+1))
+                        BREST=${item#hold:}
+                        BW=${BREST##*:}
+                        BBODY=${BREST%:*}
+                        HX=${BBODY%%,*}; HY=${BBODY#*,}
+                        HD=${HY#*,}; HY=${HY%%,*}
+                        adb shell input swipe "$HX" "$HY" "$HX" "$HY" "$HD" >/dev/null 2>&1
+                        echo "- blind hold $B: finger held at $HX,$HY for ${HD}ms, then waiting ${BW}s" >> "$R"
+                        sleep "$BW"
+                        shot "g-blind-$B"
                         continue ;;
                       key:*|swipe:*)
                         B=$((B+1))
