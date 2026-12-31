@@ -50,6 +50,10 @@ on:
         description: "Optional: exact size of the game archive in bytes; the download stage fails when the file does not match."
         required: false
         default: ""
+      extra_taps:
+        description: "When game_url is set: space separated device x,y taps sent after the game starts, one screenshot each, e.g. 1900,292. The game menu is drawn by the engine, so its items cannot be found by text."
+        required: false
+        default: ""
       game_launch_seconds:
         description: "When game_url is set: how long to watch the screen after Launch Game, in seconds (one screenshot every 5s)."
         required: false
@@ -491,6 +495,21 @@ jobs:
               if [ $((N % 3)) -eq 0 ]; then
                 dump "$OUT/ui-launch-$N.xml"
                 echo "- launch sample $N text: $(python3 "$WS/ui.py" text "$OUT/ui-launch-$N.xml")" >> "$R"
+                if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "got it"; then
+                  echo "- launch sample $N: the system fullscreen notice is up; tapping Got it to clear it" >> "$R"
+                  ui_tap "launch-$N" "got it" || true
+                  sleep 3
+                  shot "g-menu-$N"
+                fi
+                if [ $N -eq 3 ] && [ -n "${EXTRA_TAPS:-}" ]; then
+                  for t in $EXTRA_TAPS; do
+                    X=${t%,*}; Y=${t#*,}
+                    adb shell input tap "$X" "$Y" >/dev/null 2>&1
+                    echo "- extra tap at $X,$Y (device coordinates)" >> "$R"
+                    sleep 8
+                    shot "g-tap-$X-$Y"
+                  done
+                fi
                 if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "skirmish"; then ui_tap "launch-$N" "skirmish" || true; fi
                 if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "single player"; then ui_tap "launch-$N" "single player" || true; fi
                 if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "continue"; then ui_tap "launch-$N" "continue" || true; fi
@@ -752,6 +771,7 @@ jobs:
           FRAMES: ${{ inputs.frames || '5' }}
           GAME_MODE: ${{ inputs.game_url != '' }}
           GAME_LAUNCH_SECONDS: ${{ inputs.game_launch_seconds || '150' }}
+          EXTRA_TAPS: ${{ inputs.extra_taps || '' }}
           APK_URL: ${{ inputs.apk_url || 'https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk' }}
           PIN_URL: "https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk"
           PIN_CERT_SHA256: "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
