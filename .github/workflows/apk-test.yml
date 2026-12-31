@@ -801,8 +801,16 @@ jobs:
                     MATCHVERDICT="live match verified on $MNAME, clock present and advancing ($(cat "$OUT/m$MAPI-clock.txt"))"
                     echo "- map $MAPI ($MNAME): $MATCHVERDICT" >> "$R"
                     shot "g-m$MAPI-match"
-                    adb shell input tap 50 717; sleep 6
-                    shot "g-m$MAPI-match-zoomed"
+                    # the only camera control that does anything in this port is zoom:
+                    # the "+" button zooms in and an upward one-finger drag zooms out.
+                    # drag up six times to reach the widest view this port offers.
+                    Z=0
+                    while [ $Z -lt 6 ]; do
+                      adb shell input swipe 1200 700 1200 300 700 >/dev/null 2>&1
+                      sleep 3
+                      Z=$((Z+1))
+                    done
+                    shot "g-m$MAPI-zoomout"
                   done
                   echo "- map loop finished: $MAPI map(s) attempted" >> "$R"
                 fi
