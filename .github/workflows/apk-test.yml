@@ -50,6 +50,10 @@ on:
         description: "Optional: exact size of the game archive in bytes; the download stage fails when the file does not match."
         required: false
         default: ""
+      blind_sequence:
+        description: "When game_url is set: space separated x,y:wait taps sent with no screen reading at all, e.g. \"1884,240:12 1882,528:12 529,956:20\". Each tap is followed by a screenshot, then the fixed wait. Overrides the OCR chain."
+        required: false
+        default: ""
       extra_taps:
         description: "When game_url is set: space separated device x,y taps sent after the game starts, one screenshot each, e.g. 1900,292. The game menu is drawn by the engine, so its items cannot be found by text."
         required: false
@@ -510,7 +514,21 @@ jobs:
                   sleep 3
                   shot "g-menu-$N"
                 fi
-                if [ $N -eq 6 ]; then
+                if [ $N -eq 6 ] && [ -n "${BLIND_SEQ:-}" ]; then
+                  echo "- blind sequence, no screen reading: ${BLIND_SEQ}" >> "$R"
+                  B=0
+                  for item in $BLIND_SEQ; do
+                    B=$((B+1))
+                    BX=${item%%:*}; BW=${item#*:}
+                    BY=${BX#*,}; BX=${BX%,*}
+                    adb shell input tap "$BX" "$BY" >/dev/null 2>&1
+                    echo "- blind tap $B at $BX,$BY, then waiting ${BW}s" >> "$R"
+                    sleep "$BW"
+                    shot "g-blind-$B"
+                  done
+                  echo "- blind sequence done; the frames from here on are the result" >> "$R"
+                fi
+                if [ $N -eq 6 ] && [ -z "${BLIND_SEQ:-}" ]; then
                   echo "- OCR tools at run time: tesseract $(command -v tesseract || echo missing), PIL $(python3 -c 'import PIL;print("ok")' 2>/dev/null || echo missing)" >> "$R"
                   ocr_shot(){ adb exec-out screencap -p > "$OUT/ocr-$1.png" 2>/dev/null || return 1; }
                   ocr_line(){ python3 "$WS/ocr.py" words "$OUT/ocr-$1.png" 2>/dev/null | awk -F'\t' '{printf "%s ", $1}'; }
@@ -986,6 +1004,7 @@ jobs:
           GAME_MODE: ${{ inputs.game_url != '' }}
           GAME_LAUNCH_SECONDS: ${{ inputs.game_launch_seconds || '150' }}
           EXTRA_TAPS: ${{ inputs.extra_taps || '' }}
+          BLIND_SEQ: ${{ inputs.blind_sequence || '' }}
           APK_URL: ${{ inputs.apk_url || 'https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk' }}
           PIN_URL: "https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk"
           PIN_CERT_SHA256: "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
