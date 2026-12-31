@@ -718,14 +718,37 @@ jobs:
                   sleep 3
                   shot "g-menu-$N"
                 fi
-                if [ $N -eq 6 ] && [ -n "${MAP_PLAN:-}" ]; then
-                  # ---- MAP LOOP: every map in MAP_PLAN, seats filled, camera panned, one frame each ----
+                  # ---- MAP LOOP: one map per entry (row:players:name), every seat filled,
+                  # a frame of the filled setup before PLAY GAME, and one frame of the live match ----
+                  cat > /tmp/seatocr.py <<'SEATEOF'
+          import sys, subprocess
+          from PIL import Image
+          f = sys.argv[1]
+          n = int(sys.argv[2])
+          im = Image.open(f).convert("RGB")
+          for i in range(1, n + 1):
+              cy = 222 + 42 * (i - 1)
+              c = im.crop((150, cy - 19, 560, cy + 19)).resize((820, 76))
+              c.save("/tmp/seatrow.png")
+              t = subprocess.run(["tesseract", "/tmp/seatrow.png", "-", "--psm", "7"], capture_output=True, text=True).stdout.strip()
+              print("row %d: %s" % (i, t))
+          SEATEOF
+                  cat > /tmp/setupocr.py <<'SETUPEOF'
+          import sys, subprocess
+          from PIL import Image
+          im = Image.open(sys.argv[1]).convert("RGB")
+          c = im.crop((1690, 450, 2230, 505)).resize((1080, 110))
+          c.save("/tmp/mapname.png")
+          print(subprocess.run(["tesseract", "/tmp/mapname.png", "-", "--psm", "7"], capture_output=True, text=True).stdout.strip())
+          SETUPEOF
                   MAPI=0
                   for entry in $MAP_PLAN; do
                     MAPI=$((MAPI+1))
                     MROW=${entry%%:*}
-                    MNAME=${entry#*:}
-                    echo "- map $MAPI: $MNAME (in-game list row $MROW)" >> "$R"
+                    MREST=${entry#*:}
+                    MPLAYERS=${MREST%%:*}
+                    MNAME=${MREST#*:}
+                    echo "- map $MAPI: $MNAME (in-game list row $MROW, $MPLAYERS players)" >> "$R"
                     adb shell am force-stop "$PKG" >/dev/null 2>&1; sleep 2
                     adb shell am start -W -n "$COMP" >/dev/null 2>&1; sleep 9
                     dump "$OUT/ui-mp-$MAPI-home.xml"
@@ -737,7 +760,6 @@ jobs:
                     adb shell input tap 1884 240; sleep 9
                     adb shell input tap 1882 528; sleep 14
                     adb shell input tap 1935 525; sleep 10
-                    shot "g-m$MAPI-list"
                     K=0; while [ $K -lt 30 ]; do adb shell input tap 1745 270; sleep 0.35; K=$((K+1)); done
                     if [ "$MROW" -le 12 ]; then MDOWN=$((MROW-1)); MPOS=1; else MDOWN=25; MPOS=$((MROW-12)); fi
                     K=0; while [ $K -lt $MDOWN ]; do adb shell input tap 1738 513; sleep 0.35; K=$((K+1)); done
@@ -746,19 +768,20 @@ jobs:
                     shot "g-m$MAPI-row"
                     adb shell input tap 1968 454; sleep 8
                     shot "g-m$MAPI-setup"
+                    MAPREAD=$(python3 /tmp/setupocr.py "$OUT/g-m$MAPI-setup.png" 2>/dev/null | head -1)
+                    echo "- map $MAPI ($MNAME): the setup frame reads [$MAPREAD]" >> "$R"
                     adb shell input tap 1412 222; sleep 4; adb shell input tap 1412 298; sleep 4
                     adb shell input tap 1640 222; sleep 4; adb shell input tap 1640 299; sleep 4
-                    # rows 3-6 open their Players list downward (+109 to Easy Army);
-                    # rows 7 and 8 sit near the dialog's bottom edge, so the engine draws
-                    # that list shifted up and Easy Army is only +30 below the cell
-                    # rows 3-6 open their Players list downward (+109 to Easy Army);
-                    # rows 7 and 8 sit near the dialog's bottom edge, so the engine draws
-                    # that list shifted up and Easy Army is only +30 below the cell
-                    for RY in 306 348 390 432 474 516; do
+                    MRI=2
+                    while [ $MRI -le "$MPLAYERS" ]; do
+                      RY=$((222 + 42*(MRI-1)))
                       adb shell input tap 560 $RY; sleep 4
                       adb shell input tap 560 $((RY+110)); sleep 4
+                      MRI=$((MRI+1))
                     done
                     shot "g-m$MAPI-seats"
+                    python3 /tmp/seatocr.py "$OUT/g-m$MAPI-seats.png" "$MPLAYERS" > "$OUT/m$MAPI-seats.txt" 2>&1 || true
+                    echo "- map $MAPI ($MNAME): seats frame reads: $(tr '\n' ';' < "$OUT/m$MAPI-seats.txt")" >> "$R"
                     adb shell input tap 529 956; sleep 12
                     MC0=$SECONDS; MOK=0
                     while [ $((SECONDS-MC0)) -lt 300 ]; do
@@ -776,12 +799,9 @@ jobs:
                     fi
                     MATCHVERDICT="live match verified on $MNAME, clock present and advancing ($(cat "$OUT/m$MAPI-clock.txt"))"
                     echo "- map $MAPI ($MNAME): $MATCHVERDICT" >> "$R"
-                    MP=0
-                    for PP in 170,850 266,850 360,850 170,922 266,922 360,922 170,1000 266,1000 360,1000; do
-                      MP=$((MP+1))
-                      adb shell input tap ${PP%,*} ${PP#*,}; sleep 6
-                      shot "g-m$MAPI-pan$MP"
-                    done
+                    shot "g-m$MAPI-match"
+                    adb shell input tap 50 717; sleep 6
+                    shot "g-m$MAPI-match-zoomed"
                   done
                   echo "- map loop finished: $MAPI map(s) attempted" >> "$R"
                 fi
