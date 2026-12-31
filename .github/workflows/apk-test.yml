@@ -501,14 +501,47 @@ jobs:
                   sleep 3
                   shot "g-menu-$N"
                 fi
-                if [ $N -eq 3 ] && [ -n "${EXTRA_TAPS:-}" ]; then
-                  for t in $EXTRA_TAPS; do
-                    X=${t%,*}; Y=${t#*,}
-                    adb shell input tap "$X" "$Y" >/dev/null 2>&1
-                    echo "- extra tap at $X,$Y (device coordinates)" >> "$R"
-                    sleep 8
-                    shot "g-tap-$X-$Y"
-                  done
+                if [ $N -eq 3 ]; then
+                  if ! command -v tesseract >/dev/null 2>&1 || ! python3 -c "import PIL" >/dev/null 2>&1; then
+                    sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq tesseract-ocr python3-pil >/dev/null 2>&1 || true
+                  fi
+                  echo "- OCR tools: tesseract $(command -v tesseract || echo missing), PIL $(python3 -c 'import PIL;print("ok")' 2>/dev/null || echo missing)" >> "$R"
+                  ocr_shot(){ adb exec-out screencap -p > "$OUT/ocr-$1.png" 2>/dev/null || return 1; }
+                  ocr_line(){ python3 "$WS/ocr.py" words "$OUT/ocr-$1.png" 2>/dev/null | awk -F'\t' '{printf "%s ", $1}'; }
+                  ocr_tap(){
+                    C=$(python3 "$WS/ocr.py" find "$OUT/ocr-$1.png" "$2" 2>/dev/null) || return 1
+                    [ -n "$C" ] || return 1
+                    adb shell input tap $(printf '%s' "$C" | awk '{print $1, $2}') >/dev/null 2>&1
+                    echo "- OCR tap: '$2' read as '$(printf '%s' "$C" | cut -d' ' -f3-)' -> tap $(printf '%s' "$C" | awk '{print $1","$2}')" >> "$R"
+                    return 0
+                  }
+                  tap_step(){
+                    T=$1; P=$2; NXT=$3; K=0
+                    while [ $K -lt 3 ]; do
+                      K=$((K+1))
+                      ocr_shot "$T-$K" || return 1
+                      echo "- OCR screen $T-$K: $(ocr_line "$T-$K")" >> "$R"
+                      if ocr_tap "$T-$K" "$P"; then
+                        sleep 8
+                        shot "g-$T-$K"
+                        ocr_shot "$T-$K-after"
+                        W=$(ocr_line "$T-$K-after")
+                        echo "- after tapping '$P': $(printf '%s' "$W" | cut -c1-220)" >> "$R"
+                        if [ -z "$NXT" ]; then return 0; fi
+                        case "$W" in *"$NXT"*) echo "- screen advanced: '$NXT' visible" >> "$R"; return 0 ;; esac
+                        echo "- '$NXT' not on screen yet, retrying" >> "$R"
+                      else
+                        echo "- '$P' not found on screen $T-$K" >> "$R"
+                      fi
+                      sleep 4
+                    done
+                    return 1
+                  }
+                  tap_step menu "SOLO" "SKIRMISH" || echo "- could not open Solo Play" >> "$R"
+                  tap_step solo "SKIRMISH" "START" || echo "- could not open Skirmish" >> "$R"
+                  tap_step setup "START" "" || echo "- could not press Start" >> "$R"
+                  sleep 5
+                  shot "g-after-start"
                 fi
                 if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "skirmish"; then ui_tap "launch-$N" "skirmish" || true; fi
                 if python3 "$WS/ui.py" has "$OUT/ui-launch-$N.xml" "single player"; then ui_tap "launch-$N" "single player" || true; fi
@@ -756,6 +789,112 @@ jobs:
               sys.exit(main())
           UISCRIPT
           python3 -c "import py_compile;py_compile.compile('ui.py',doraise=True)" && echo "ui.py written and compiles"
+          cat > ocr.py <<'OCRSCRIPT'
+          #!/usr/bin/env python3
+          """Read text the game engine drew, straight off a screenshot.
+
+          The Generals menus are rendered by the engine, so the accessibility tree is empty.
+          This thresholds the screenshot and asks tesseract for the words and their boxes.
+
+            ocr.py words <png>           -> text<TAB>x<TAB>y<TAB>w<TAB>h, in the original image's pixels
+            ocr.py find <png> <pattern>  -> "device_x device_y matched_text" for the first match
+          """
+          import csv
+          import io
+          import os
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+
+          UPSCALE = 2
+          THRESHOLD = 140
+
+
+          def png_size(path):
+              with open(path, "rb") as f:
+                  head = f.read(24)
+              if head[:8] != b"\x89PNG\r\n\x1a\n":
+                  return None
+              return struct.unpack(">II", head[16:24])
+
+
+          def prepared(path):
+              """Grayscale, upscaled and thresholded copy; returns (tmp_png, scale) or (path, 1)."""
+              try:
+                  from PIL import Image
+              except Exception:
+                  return path, 1
+              try:
+                  im = Image.open(path).convert("L")
+                  w, h = im.size
+                  im = im.resize((w * UPSCALE, h * UPSCALE), Image.LANCZOS)
+                  im = im.point(lambda p: 255 if p > THRESHOLD else 0)
+                  fd, tmp = tempfile.mkstemp(suffix=".png")
+                  os.close(fd)
+                  im.save(tmp)
+                  return tmp, UPSCALE
+              except Exception:
+                  return path, 1
+
+
+          def words(path):
+              img, scale = prepared(path)
+              try:
+                  out = subprocess.run(["tesseract", img, "stdout", "--psm", "11", "tsv"],
+                                       capture_output=True, text=True, timeout=120).stdout
+              except Exception:
+                  return []
+              rows = list(csv.DictReader(io.StringIO(out), delimiter="\t"))
+              res = []
+              for r in rows:
+                  t = (r.get("text") or "").strip()
+                  try:
+                      conf = float(r.get("conf") or -1)
+                  except ValueError:
+                      conf = -1
+                  if not t or conf < 40:
+                      continue
+                  try:
+                      x = int(r["left"]) // scale
+                      y = int(r["top"]) // scale
+                      w = max(1, int(r["width"]) // scale)
+                      h = max(1, int(r["height"]) // scale)
+                  except (KeyError, ValueError):
+                      continue
+                  res.append((t, x, y, w, h))
+              return res
+
+
+          def main():
+              if len(sys.argv) < 3:
+                  print("usage: ocr.py words|find <png> [pattern]")
+                  return 2
+              cmd, path = sys.argv[1], sys.argv[2]
+              if cmd == "words":
+                  for t, x, y, w, h in words(path):
+                      print("%s\t%d\t%d\t%d\t%d" % (t, x, y, w, h))
+                  return 0
+              if cmd == "find":
+                  pat = (sys.argv[3] if len(sys.argv) > 3 else "").lower()
+                  size = png_size(path)
+                  if not size:
+                      return 1
+                  iw, ih = size
+                  dw, dh = (2340, 1080) if iw > ih else (1080, 2340)
+                  for t, x, y, w, h in words(path):
+                      if pat in t.lower():
+                          print("%d %d %s" % (round((x + w / 2.0) * dw / iw),
+                                              round((y + h / 2.0) * dh / ih), t))
+                          return 0
+                  return 1
+              return 2
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          OCRSCRIPT
+          python3 -c "import py_compile;py_compile.compile('ocr.py',doraise=True)" && echo "ocr.py written and compiles"
 
           bash -n run-test.sh
           echo "run-test.sh written and syntax-checked"
