@@ -72,9 +72,11 @@ jobs:
           echo "- /dev/kvm: $(ls -l /dev/kvm | tr -s ' ')" >> "$R"
           echo "- cpu virtualisation flag lines: $(grep -Ec '(vmx|svm)' /proc/cpuinfo)" >> "$R"
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          EMU=$(ls "$SDK"/emulator/emulator 2>/dev/null | head -1)
+          EMU=""
+          if [ -d "$SDK/emulator" ]; then EMU=$(ls "$SDK"/emulator/emulator 2>/dev/null | head -1); fi
+          ARC=0
           if [ -x "$EMU" ]; then
-            ACC=$("$EMU" -accel-check 2>&1); ARC=$?
+            ACC=$("$EMU" -accel-check 2>&1) || ARC=$?
             echo "- emulator -accel-check exit $ARC: $(printf '%s' "$ACC" | tr '\n' ' ')" >> "$R"
             if [ $ARC -ne 0 ]; then
               echo "- STAGE host/KVM: **FAILED** - the emulator's own acceleration check reports no usable acceleration (exit $ARC)" >> "$R"
@@ -107,10 +109,11 @@ jobs:
           echo "- apk sha256 (computed): \`$SHA\`" >> "$R"
 
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          AS=$(ls "$SDK"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          AS=""
+          if [ -d "$SDK/build-tools" ]; then AS=$(ls "$SDK"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1); fi
           CERT=""
           if [ -n "$AS" ]; then
-            CERT=$("$AS" verify --print-certs "$APK" 2>/dev/null | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1)
+            CERT=$("$AS" verify --print-certs "$APK" 2>/dev/null | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1) || CERT=""
           fi
           if [ -n "$CERT" ]; then
             echo "- apk signer cert sha256: \`$CERT\`" >> "$R"
