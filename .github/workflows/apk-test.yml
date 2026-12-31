@@ -463,6 +463,21 @@ jobs:
             adb logcat -c || true
             adb shell am start -W -n "$COMP" > "$OUT/game-relaunch.log" 2>&1
             sleep 6
+            # the emulator's own launcher ANRs on a cold boot now and then and covers the
+            # screen ("Pixel Launcher isn't responding | Close app | Wait"), which made a run
+            # report that no Launch Game control existed
+            ANRK=0
+            while [ $ANRK -lt 3 ]; do
+              ANRK=$((ANRK+1))
+              dump "$OUT/ui-anr-$ANRK.xml"
+              if python3 "$WS/ui.py" has "$OUT/ui-anr-$ANRK.xml" "isn't responding"; then
+                echo "- a system ANR dialog is in front ($(python3 "$WS/ui.py" text "$OUT/ui-anr-$ANRK.xml" | cut -c1-90)); tapping Wait" >> "$R"
+                ui_tap "anr-$ANRK" "wait" || true
+                sleep 5
+              else
+                break
+              fi
+            done
             shot g1-launcher-with-files
             ui_text g1
             # the launcher can open with a news/update popup over it (a version banner with a
@@ -569,7 +584,7 @@ jobs:
               shot g-maps-tab
               MSTEP=0
               MIMPORTED=""
-              while [ $MSTEP -lt 14 ]; do
+              while [ $MSTEP -lt 20 ]; do
                 MSTEP=$((MSTEP+1))
                 dump "$OUT/ui-map-$MSTEP.xml"
                 MT=$(python3 "$WS/ui.py" text "$OUT/ui-map-$MSTEP.xml")
@@ -584,21 +599,47 @@ jobs:
                   echo "- the launcher reported the import: $MT" >> "$R"
                   break
                 fi
-                # one import control on the Maps screen ("Import map files or ZIPs"), then
-                # Android's picker: open the roots drawer, go to Downloads, tap the zip
-                if python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "import map files"; then
-                  ui_tap "map-$MSTEP" "import map files" || true
-                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "maps.zip"; then
+                # Two routes, both driven by on-screen text: the zip through Android's
+                # picker (roots drawer -> Downloads -> maps.zip), and the app's own folder
+                # import (a tree picker walked by path -> Use This Folder), plus Refresh.
+                MPATH=$(python3 "$WS/ui.py" path "$OUT/ui-map-$MSTEP.xml")
+                case "$MPATH" in
+                  */maps)
+                    echo "- map import step $MSTEP: inside the map folder, tapping Use This Folder" >> "$R"
+                    ui_tap "map-$MSTEP" "use this folder" || true
+                    sleep 10
+                    shot "g-map-imported"
+                    continue ;;
+                  */Download)
+                    echo "- map import step $MSTEP: in Download, opening the maps folder" >> "$R"
+                    ui_tap "map-$MSTEP" "maps" || true
+                    sleep 6
+                    continue ;;
+                esac
+                if python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "maps.zip"; then
                   ui_tap "map-$MSTEP" "maps.zip" || true
-                  sleep 8
+                  sleep 10
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "import maps from a folder"; then
+                  ui_tap "map-$MSTEP" "import maps from a folder" || true
+                  sleep 6
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "downloads"; then
                   ui_tap "map-$MSTEP" "downloads" || true
+                  sleep 4
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "show roots"; then
                   ui_tap "map-$MSTEP" "show roots" || true
+                  sleep 3
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "import map files"; then
+                  ui_tap "map-$MSTEP" "import map files" || true
+                  sleep 6
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "refresh"; then
+                  ui_tap "map-$MSTEP" "refresh" || true
+                  sleep 6
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "more options"; then
                   ui_tap "map-$MSTEP" "more options" || true
+                  sleep 3
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "internal storage"; then
                   ui_tap "map-$MSTEP" "internal storage" || true
+                  sleep 4
                 else
                   echo "- map import step $MSTEP: no known control on this screen, stopping the walk" >> "$R"
                   break
@@ -955,7 +996,7 @@ jobs:
                       s = label(n)
                       if s and s not in seen:
                           seen.append(s)
-                  print(" | ".join(seen[:30]) if seen else "(no text nodes)")
+                  print(" | ".join(seen[:200]) if seen else "(no text nodes)")
                   return 0
               if cmd == "pkg":
                   for n in ns:
