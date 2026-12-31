@@ -555,7 +555,7 @@ jobs:
             # ---- MAP IMPORT: push the zip and let the app's own Maps library install it ----
             if [ -n "${MAP_ZIP_URL:-}" ]; then
               MZ="$OUT/maps.zip"
-              MC=$(curl -sSL --retry 0 -o "$MZ" -w '%{http_code}' "$MAP_ZIP_URL" 2>/dev/null || echo 000)
+              MC=$(curl -sSL --retry 4 --retry-delay 5 --retry-all-errors -o "$MZ" -w '%{http_code}' "$MAP_ZIP_URL" 2>/dev/null || echo 000)
               MSZ=$(stat -c%s "$MZ" 2>/dev/null || echo 0)
               echo "- map archive: http $MC, $MSZ bytes, sha256 $(sha256sum "$MZ" 2>/dev/null | cut -d' ' -f1)" >> "$R"
               MAGIC=$(head -c 2 "$MZ" 2>/dev/null | od -An -c | tr -d ' \n')
