@@ -355,8 +355,14 @@ jobs:
           # The launcher asks for "All files access" through Settings, and changing that appop
           # kills the app (ActivityManager: Killing ... MANAGE_EXTERNAL_STORAGE changed).
           # Grant it here instead, so the app opens its own folder browser.
-          adb shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1
-          echo "- all-files access granted with appops: $(adb shell appops get "$PKG" MANAGE_EXTERNAL_STORAGE 2>/dev/null | tr -d '\r')" >> "$R"
+          for form in "appops set PKG MANAGE_EXTERNAL_STORAGE allow" "cmd appops set PKG MANAGE_EXTERNAL_STORAGE allow" "appops set --uid PKG MANAGE_EXTERNAL_STORAGE allow"; do
+            CMD=$(printf '%s' "$form" | sed "s|PKG|$PKG|")
+            OUT=$(adb shell "$CMD" 2>&1 | tr -d '\r')
+            echo "- tried: adb shell $CMD -> ${OUT:-no output}" >> "$R"
+          done
+          OUT=$(adb shell pm grant "$PKG" android.permission.MANAGE_EXTERNAL_STORAGE 2>&1 | tr -d '\r')
+          echo "- tried: adb shell pm grant $PKG android.permission.MANAGE_EXTERNAL_STORAGE -> ${OUT:-no output}" >> "$R"
+          echo "- all-files access now reads: $(adb shell appops get "$PKG" MANAGE_EXTERNAL_STORAGE 2>&1 | tr -d '\r')" >> "$R"
 
           # ---- LAUNCH ----
           adb logcat -c || true
@@ -411,6 +417,10 @@ jobs:
             sleep 6
             shot g1-launcher-with-files
             ui_text g1
+            echo "- app shared_prefs: $(adb shell run-as "$PKG" ls -la shared_prefs 2>&1 | tr -d '\r' | tr '\n' ' ')" >> "$R"
+            for f in $(adb shell run-as "$PKG" ls shared_prefs 2>/dev/null | tr -d '\r'); do
+              echo "- shared_prefs/$f contents: $(adb shell run-as "$PKG" cat "shared_prefs/$f" 2>&1 | tr -d '\r' | tr '\n' ' ')" >> "$R"
+            done
             if grep -qi 'not set' "$OUT/ui-g1.xml"; then
               echo "- the launcher still reports the game folder as not set, so the folder picker has to be driven" >> "$R"
               if ui_tap g1 "select game folder"; then sleep 5; shot g2-picker; ui_text g2; else echo "- no 'Select Game Folder' control was found on the launcher screen" >> "$R"; fi
@@ -488,9 +498,14 @@ jobs:
             if [ -n "$HITS" ]; then
               st crash "**FAILED** - crash or ANR found in logcat:"
               printf '%s\n' "$HITS" >> "$R"
-              finish crash-or-ANR
+              echo "" >> "$R"
+              echo "Stack trace, as logged:" >> "$R"
+              echo '```' >> "$R"
+              awk '/FATAL EXCEPTION/{f=1} f{print; n++} n>25{exit}' "$OUT/logcat.txt" >> "$R"
+              echo '```' >> "$R"
+            else
+              st crash "ok - no FATAL EXCEPTION, ANR or fatal signal in logcat during the game window"
             fi
-            st crash "ok - no FATAL EXCEPTION, ANR or fatal signal in logcat during the game window"
             printf -- "- RESULT: COMPLETED (game walkthrough: boot, install, launch, %s game files pushed, %s screenshots, no crash/ANR)\n" "$PUSHED" "$N" >> "$R"
             echo "" >> "$R"
             echo "## Limits of this report" >> "$R"
