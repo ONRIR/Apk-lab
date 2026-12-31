@@ -569,7 +569,7 @@ jobs:
               shot g-maps-tab
               MSTEP=0
               MIMPORTED=""
-              while [ $MSTEP -lt 10 ]; do
+              while [ $MSTEP -lt 14 ]; do
                 MSTEP=$((MSTEP+1))
                 dump "$OUT/ui-map-$MSTEP.xml"
                 MT=$(python3 "$WS/ui.py" text "$OUT/ui-map-$MSTEP.xml")
@@ -577,33 +577,28 @@ jobs:
                 case "$MT" in
                   *"Imported "*|*"Importing maps"*) MIMPORTED="$MT" ;;
                 esac
+                if [ -n "${MAP_EXPECT:-}" ]; then
+                  case "$MT" in *"$MAP_EXPECT"*) MIMPORTED="$MT" ;; esac
+                fi
                 if [ -n "$MIMPORTED" ] && [ $MSTEP -gt 1 ]; then
                   echo "- the launcher reported the import: $MT" >> "$R"
                   break
                 fi
-                MPATH=$(python3 "$WS/ui.py" path "$OUT/ui-map-$MSTEP.xml")
-                case "$MPATH" in
-                  */maps)
-                    echo "- map import step $MSTEP: inside the map folder, tapping Use This Folder" >> "$R"
-                    ui_tap "map-$MSTEP" "use this folder" || true
-                    sleep 6
-                    shot "g-map-imported"
-                    continue ;;
-                esac
-                if python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "import maps from a folder"; then
-                  ui_tap "map-$MSTEP" "import maps from a folder" || true
+                # one import control on the Maps screen ("Import map files or ZIPs"), then
+                # Android's picker: open the roots drawer, go to Downloads, tap the zip
+                if python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "import map files"; then
+                  ui_tap "map-$MSTEP" "import map files" || true
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "maps.zip"; then
                   ui_tap "map-$MSTEP" "maps.zip" || true
-                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "browse and import"; then
-                  ui_tap "map-$MSTEP" "browse and import" || true
-                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "add maps"; then
-                  ui_tap "map-$MSTEP" "add maps" || true
-                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "maps"; then
-                  ui_tap "map-$MSTEP" "maps" || true
-                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "download"; then
-                  ui_tap "map-$MSTEP" "download" || true
-                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "show my maps"; then
-                  ui_tap "map-$MSTEP" "show my maps" || true
+                  sleep 8
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "downloads"; then
+                  ui_tap "map-$MSTEP" "downloads" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "show roots"; then
+                  ui_tap "map-$MSTEP" "show roots" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "more options"; then
+                  ui_tap "map-$MSTEP" "more options" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "internal storage"; then
+                  ui_tap "map-$MSTEP" "internal storage" || true
                 else
                   echo "- map import step $MSTEP: no known control on this screen, stopping the walk" >> "$R"
                   break
