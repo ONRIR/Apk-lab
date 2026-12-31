@@ -396,6 +396,29 @@ jobs:
           if [ "${GAME_MODE:-false}" = "true" ]; then
             GD="$WS/gamedata"
             shot(){ adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
+            # The match clock is engine-drawn, so there is no text node to read. It is a white
+            # digits block in the top-right corner: present in both shots, and different between
+            # them. Landscape frame, a clock-sized amount of white in that box, and a small change
+            # (a loading screen changes the whole box, a launcher is portrait).
+          cat > /tmp/clock.py <<'CLOCKPY'
+          import sys
+          from PIL import Image
+          def box(p):
+              im = Image.open(p).convert('RGB')
+              W, H = im.size
+              return im.crop((int(W*0.86), 0, int(W*0.998), int(H*0.075))), W, H
+          a, Wa, Ha = box(sys.argv[1])
+          b, Wb, Hb = box(sys.argv[2])
+          def white(im):
+              return sum(1 for px in im.getdata() if px[0] > 200 and px[1] > 200 and px[2] > 200)
+          wa, wb = white(a), white(b)
+          diff = sum(1 for x, y in zip(list(a.getdata()), list(b.getdata()))
+                     if abs(x[0]-y[0]) + abs(x[1]-y[1]) + abs(x[2]-y[2]) > 60)
+          landscape = Wa > Ha * 1.8 and Wb > Hb * 1.8
+          print("landscape %s, clock-region white pixels %d then %d, changed pixels %d" % (landscape, wa, wb, diff))
+          ok = landscape and 120 <= wa <= 900 and 120 <= wb <= 900 and 20 <= diff <= 3000
+          sys.exit(0 if ok else 1)
+          CLOCKPY
             ui_text(){ dump "$OUT/ui-$1.xml"; echo "- screen $1 text: $(python3 "$WS/ui.py" text "$OUT/ui-$1.xml")" >> "$R"; }
             ui_tap(){ C=$(python3 "$WS/ui.py" tap "$OUT/ui-$1.xml" "$2"); [ -n "$C" ] || return 1; adb shell input tap $C >/dev/null 2>&1; echo "- tapped '$2' at $C on screen $1" >> "$R"; return 0; }
 
@@ -511,7 +534,7 @@ jobs:
               sleep 6
             fi
             ui_text g4
-            if ui_tap g4 "launch game"; then :; elif ui_tap g3 "launch game"; then :; elif ui_tap g1 "launch game"; then :; else echo "- no 'Launch Game' control found, so nothing was pressed" >> "$R"; fi
+            if ui_tap g4 "launch game"; then :; elif ui_tap g3 "launch game"; then :; elif ui_tap g1 "launch game"; then :; else echo "- STAGE launch-game: **FAILED** - no 'Launch Game' control was found on the launcher screen, so the game was never started" >> "$R"; finish launch-game; fi
             echo "- watching the screen for ${GAME_LAUNCH_SECONDS}s after Launch Game, one screenshot every 5s" >> "$R"
             N=0
             END=$((SECONDS+GAME_LAUNCH_SECONDS))
@@ -531,11 +554,36 @@ jobs:
                 if [ $N -eq 6 ] && [ -n "${BLIND_SEQ:-}" ]; then
                   echo "- blind sequence, no screen reading: ${BLIND_SEQ}" >> "$R"
                   B=0
+                  MATCHVERDICT="live match NOT verified (the sequence carried no clock check)"
                   for item in $BLIND_SEQ; do
                     case "$item" in
                       wait:*)
                         echo "- blind wait ${item#wait:}s (no tap)" >> "$R"
                         sleep "${item#wait:}"
+                        continue ;;
+                      clock:*)
+                        # everything after this point is inside the match: the clock has to be
+                        # there and has to advance, or the in-match taps are never sent
+                        CLIMIT=${item#clock:}
+                        CT0=$SECONDS
+                        MATCHVERDICT="live match NOT verified (no advancing match clock within ${CLIMIT}s)"
+                        while [ $((SECONDS-CT0)) -lt "$CLIMIT" ]; do
+                          adb exec-out screencap -p > "$OUT/clock-a.png" 2>/dev/null || true
+                          sleep 5
+                          adb exec-out screencap -p > "$OUT/clock-b.png" 2>/dev/null || true
+                          if python3 /tmp/clock.py "$OUT/clock-a.png" "$OUT/clock-b.png" > "$OUT/clock-check.txt" 2>&1; then
+                            MATCHVERDICT="live match verified, clock present and advancing $((SECONDS-CT0))s after the marker ($(cat "$OUT/clock-check.txt"))"
+                            break
+                          fi
+                          sleep 5
+                        done
+                        echo "- match clock check: $MATCHVERDICT" >> "$R"
+                        case "$MATCHVERDICT" in
+                          live\ match\ verified*) : ;;
+                          *)
+                            echo "- STAGE match: **FAILED** - the game never reached a live match within ${CLIMIT}s, so the in-match taps after this point were not sent" >> "$R"
+                            finish match ;;
+                        esac
                         continue ;;
                     esac
                     B=$((B+1))
@@ -622,7 +670,7 @@ jobs:
             else
               st crash "ok - no FATAL EXCEPTION, ANR or fatal signal in logcat during the game window"
             fi
-            printf -- "- RESULT: COMPLETED (game walkthrough: boot, install, launch, %s game files pushed, %s screenshots, no crash/ANR)\n" "$PUSHED" "$N" >> "$R"
+            printf -- "- RESULT: COMPLETED (game walkthrough: boot, install, launch, %s game files pushed, %s screenshots, %s, no crash/ANR)\n" "$PUSHED" "$N" "${MATCHVERDICT:-live match NOT verified (the sequence carried no clock check)}" >> "$R"
             echo "" >> "$R"
             echo "## Limits of this report" >> "$R"
             echo "- The screenshots are what was on screen at the sampled moments only; a black frame is reported as a black frame, not explained." >> "$R"
