@@ -51,7 +51,7 @@ on:
         required: false
         default: ""
       map_zip_url:
-        description: "Optional: URL of one zip of maps (one folder per map, each with <name>.map + <name>.tga + <name>.map.str). When set, the run pushes the zip to the device and imports it through the launcher's own Maps library, then records what the library shows."
+        description: "Optional: URL of one zip of maps (one folder per map, each with <name>.map + <name>.tga + <name>.map.str). When set, the run unpacks it, pushes the map folders to /sdcard/Download/maps, and imports them through the launcher's own Maps library folder import, then records what the library shows."
         required: false
         default: ""
       map_expect_name:
@@ -547,6 +547,21 @@ jobs:
               echo "- map archive contents: $(unzip -l "$MZ" 2>/dev/null | awk 'NR>3 && $4 != "" {print $4}' | head -40 | tr '\n' ' ')" >> "$R"
               adb push "$MZ" /sdcard/Download/maps.zip > "$OUT/map-push.log" 2>&1
               echo "- map archive on the device: $(adb shell ls -l /sdcard/Download/maps.zip 2>&1 | tr -d '\r')" >> "$R"
+              # the app's folder import scans a folder and its subfolders, so the maps are also
+              # unpacked on the device: that walk is a tree picker, the same kind the game-folder
+              # walk already drives, instead of a file picker that opens on an empty "Recent"
+              rm -rf "$OUT/maps-import" && mkdir -p "$OUT/maps-import"
+              unzip -q -o "$MZ" -d "$OUT/maps-import" 2>>"$OUT/map-unzip.log" || true
+              MFILES=$(find "$OUT/maps-import" -type f \( -name '*.map' -o -name '*.tga' -o -name '*.str' \) | wc -l)
+              MMAPS=$(find "$OUT/maps-import" -type f -name '*.map' | wc -l)
+              echo "- map archive unpacked on the runner: $MFILES files, $MMAPS .map files: $(find "$OUT/maps-import" -type f -name '*.map' -printf '%f ' 2>/dev/null)" >> "$R"
+              if [ "$MMAPS" -lt 1 ]; then
+                st map-import "**FAILED** - the archive held no .map files"
+                finish map-import
+              fi
+              adb shell rm -rf /sdcard/Download/maps >/dev/null 2>&1
+              adb push "$OUT/maps-import/." /sdcard/Download/maps/ > "$OUT/map-push2.log" 2>&1
+              echo "- maps on the device: $(adb shell 'find /sdcard/Download/maps -name "*.map" 2>/dev/null | wc -l' | tr -d '\r') .map files under /sdcard/Download/maps" >> "$R"
               # open the Maps tab, then walk the library's own import flow by its on-screen text
               dump "$OUT/ui-maps-0.xml"
               ui_tap maps-0 "maps" || echo "- no 'Maps' tab was found on the launcher" >> "$R"
@@ -566,14 +581,25 @@ jobs:
                   echo "- the launcher reported the import: $MT" >> "$R"
                   break
                 fi
-                if python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "maps.zip"; then
+                MPATH=$(python3 "$WS/ui.py" path "$OUT/ui-map-$MSTEP.xml")
+                case "$MPATH" in
+                  */maps)
+                    echo "- map import step $MSTEP: inside the map folder, tapping Use This Folder" >> "$R"
+                    ui_tap "map-$MSTEP" "use this folder" || true
+                    sleep 6
+                    shot "g-map-imported"
+                    continue ;;
+                esac
+                if python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "import maps from a folder"; then
+                  ui_tap "map-$MSTEP" "import maps from a folder" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "maps.zip"; then
                   ui_tap "map-$MSTEP" "maps.zip" || true
-                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "import map files"; then
-                  ui_tap "map-$MSTEP" "import map files" || true
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "browse and import"; then
                   ui_tap "map-$MSTEP" "browse and import" || true
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "add maps"; then
                   ui_tap "map-$MSTEP" "add maps" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "maps"; then
+                  ui_tap "map-$MSTEP" "maps" || true
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "download"; then
                   ui_tap "map-$MSTEP" "download" || true
                 elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "show my maps"; then
