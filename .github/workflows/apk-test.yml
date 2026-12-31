@@ -1,0 +1,354 @@
+name: apk-test
+
+# One APK in, screenshots + logcat + a staged report out.
+# Press "Run workflow" and change nothing: the defaults already point at a small
+# open-source test APK and an API 35 x86_64 image.
+#
+# A green run means every stage passed: host/KVM (proved by an open /dev/kvm descriptor),
+# apk file and integrity, boot, install, launch, a change observed after a tap on a
+# settled screen, the app still in the foreground, and no crash/ANR in the window.
+# Each stage writes its own line into the report and a failure names the stage.
+# An artifact is uploaded even when the run dies early.
+#
+# Pinned versions (see also the comment on each `uses:` line):
+#   reactivecircus/android-emulator-runner v2.38.0 @ a421e43855164a8197daf9d8d40fe71c6996bb0d
+#   actions/upload-artifact               v7.0.2  @ cf430e030ddbb5b0abf93d22962f4752f3646cd9
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "APK download URL"
+        required: false
+        default: "https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk"
+      api_level:
+        description: "Android API level of the emulator image"
+        required: false
+        default: "35"
+      wait_seconds:
+        description: "Seconds to watch the app after the tap"
+        required: false
+        default: "20"
+
+jobs:
+  test:
+    # fixed image, not a moving label
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: 0. Prepare the report
+        env:
+          APK_URL: ${{ inputs.apk_url || 'https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk' }}
+          API_LEVEL: ${{ inputs.api_level || '35' }}
+        run: |
+          mkdir -p apk-test-run
+          R=apk-test-run/report.md
+          {
+            echo "# APK test report"
+            echo
+            echo "- started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- apk url: $APK_URL"
+            echo "- job workspace: $GITHUB_WORKSPACE (the APK is written here as app.apk)"
+            echo "- emulator image requested: API $API_LEVEL, google_apis, x86_64, profile pixel_5"
+            echo "- runner image: ubuntu-24.04"
+            echo "- action pins: android-emulator-runner v2.38.0 @ a421e43855164a8197daf9d8d40fe71c6996bb0d; upload-artifact v7.0.2 @ cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+            echo
+            echo "## Stages"
+          } > "$R"
+
+      - name: 1. Host and KVM check (before boot)
+        run: |
+          set -uo pipefail
+          R=apk-test-run/report.md
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if [ ! -e /dev/kvm ]; then
+            echo "- STAGE host/KVM: **FAILED** - /dev/kvm does not exist on this runner" >> "$R"
+            echo "- RESULT: FAIL (stage: host/KVM)" >> "$R"
+            exit 1
+          fi
+          echo "- /dev/kvm: $(ls -l /dev/kvm | tr -s ' ')" >> "$R"
+          echo "- cpu virtualisation flag lines: $(grep -Ec '(vmx|svm)' /proc/cpuinfo)" >> "$R"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          EMU=$(ls "$SDK"/emulator/emulator 2>/dev/null | head -1)
+          if [ -x "$EMU" ]; then
+            ACC=$("$EMU" -accel-check 2>&1); ARC=$?
+            echo "- emulator -accel-check exit $ARC: $(printf '%s' "$ACC" | tr '\n' ' ')" >> "$R"
+            if [ $ARC -ne 0 ]; then
+              echo "- STAGE host/KVM: **FAILED** - the emulator's own acceleration check reports no usable acceleration (exit $ARC)" >> "$R"
+              echo "- RESULT: FAIL (stage: host/KVM)" >> "$R"
+              exit 1
+            fi
+            echo "- STAGE host/KVM: ok before boot (/dev/kvm present, emulator -accel-check reports usable acceleration)" >> "$R"
+          else
+            echo "- STAGE host/KVM: ok before boot (/dev/kvm present; emulator binary not installed yet, so the acceleration check runs after boot)" >> "$R"
+          fi
+
+      - name: 2. Download the APK and check its identity
+        env:
+          APK_URL: ${{ inputs.apk_url || 'https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk' }}
+          PIN_URL: "https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk"
+          PIN_SHA256: "dac55a0d17b1edf7e7286b48cfbd70c7c52fbb32a00af062c68830a437c47959"
+          PIN_CERT_SHA256: "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
+        run: |
+          set -uo pipefail
+          R=apk-test-run/report.md
+          if ! curl -fL --retry 3 -o "$GITHUB_WORKSPACE/app.apk" "$APK_URL"; then
+            echo "- STAGE apk download: **FAILED** - could not download $APK_URL" >> "$R"
+            echo "- RESULT: FAIL (stage: apk download)" >> "$R"
+            exit 1
+          fi
+          APK="$GITHUB_WORKSPACE/app.apk"
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          echo "- apk written to: $APK" >> "$R"
+          echo "- apk size: $(stat -c %s "$APK") bytes" >> "$R"
+          echo "- apk sha256 (computed): \`$SHA\`" >> "$R"
+
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          AS=$(ls "$SDK"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          CERT=""
+          if [ -n "$AS" ]; then
+            CERT=$("$AS" verify --print-certs "$APK" 2>/dev/null | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1)
+          fi
+          if [ -n "$CERT" ]; then
+            echo "- apk signer cert sha256: \`$CERT\`" >> "$R"
+          else
+            echo "- apk signer cert sha256: **not readable** (apksigner not found, or unsigned)" >> "$R"
+          fi
+
+          if [ "$APK_URL" = "$PIN_URL" ]; then
+            if [ "$SHA" != "$PIN_SHA256" ]; then
+              echo "- STAGE apk integrity: **FAILED** - sha256 does not match the pin (pinned $PIN_SHA256)" >> "$R"
+              echo "- RESULT: FAIL (stage: apk integrity)" >> "$R"
+              exit 1
+            fi
+            if [ -n "$CERT" ] && [ "$CERT" != "$PIN_CERT_SHA256" ]; then
+              echo "- STAGE apk integrity: **FAILED** - signer certificate does not match the pin (pinned $PIN_CERT_SHA256)" >> "$R"
+              echo "- RESULT: FAIL (stage: apk integrity)" >> "$R"
+              exit 1
+            fi
+            echo "- STAGE apk integrity: ok (sha256 and signer certificate match the pins in this workflow file)" >> "$R"
+            echo "  What this proves: the bytes installed are the bytes this workflow names. It does not prove the upstream source is trustworthy - the pin lives in the same file, so whoever can edit the file can change the pin." >> "$R"
+          else
+            echo "- STAGE apk integrity: hash logged only, NOT verified (custom apk_url, so no pin applies)" >> "$R"
+            echo "  What this proves: nothing about the file's origin. Only the sha256 and the signer above were recorded." >> "$R"
+          fi
+
+      - name: 3. Write the test script
+        run: |
+          cat > run-test.sh <<'TESTSCRIPT'
+          #!/usr/bin/env bash
+          # Runs inside the emulator step: install, launch, tap once on a settled screen,
+          # record what changed, watch for crash/ANR.
+          set -uo pipefail
+          OUT=apk-test-run; R="$OUT/report.md"
+          WS="${GITHUB_WORKSPACE:-$PWD}"
+          APK="$WS/app.apk"
+          st(){ printf -- "- STAGE %s: %s\n" "$1" "$2" >> "$R"; }
+          finish(){ printf -- "- RESULT: FAIL (stage: %s)\n" "$1" >> "$R"; echo "FAILED STAGE: $1"; cat "$R"; exit 1; }
+          dump(){ adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml "$1" >/dev/null 2>&1; }
+          fg(){ adb shell dumpsys activity activities 2>/dev/null | grep -m1 -E "mResumedActivity|topResumedActivity" | tr -d '\r'; }
+          nodes(){ grep -o '<node' "$1" 2>/dev/null | wc -l; }
+          coords(){ tr '>' '\n' < "$1" 2>/dev/null \
+            | grep 'clickable="true"' \
+            | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p' \
+            | awk '{w=$3-$1; h=$4-$2; if (w>=40 && h>=40 && $2>=80 && $4<=2300) {printf "%d %d\n", ($1+$3)/2, ($2+$4)/2; exit}}'; }
+
+          st boot "ok - the emulator reached the test script"
+          echo "- device: $(adb shell getprop ro.product.model | tr -d '\r') / API $(adb shell getprop ro.build.version.sdk | tr -d '\r') / $(adb shell getprop ro.product.cpu.abi | tr -d '\r') / ro.kernel.qemu=$(adb shell getprop ro.kernel.qemu | tr -d '\r')" >> "$R"
+
+          # ---- APK file: absolute path, never the working directory ----
+          if [ ! -f "$APK" ]; then
+            st apk-file "**FAILED** - $APK does not exist (the download step writes app.apk into the job workspace)"
+            finish apk-file
+          fi
+          st apk-file "ok - $APK ($(stat -c %s "$APK") bytes)"
+
+          # ---- KVM: proof is an open descriptor on /dev/kvm held by the emulator process ----
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          EMU=$(ls "$SDK"/emulator/emulator 2>/dev/null | head -1)
+          ACC=""; ARC=1
+          if [ -x "$EMU" ]; then ACC=$("$EMU" -accel-check 2>&1); ARC=$?; fi
+          echo "- emulator -accel-check exit $ARC: $(printf '%s' "$ACC" | tr '\n' ' ')" >> "$R"
+          PROCS=$(pgrep -f 'qemu-system|emulator/emulator' 2>/dev/null | tr '\n' ' ')
+          echo "- emulator-related processes: ${PROCS:-none}" >> "$R"
+          KVM_EV=""
+          for p in $PROCS; do
+            for f in /proc/$p/fd/*; do
+              t=$(readlink "$f" 2>/dev/null) || continue
+              case "$t" in */dev/kvm) KVM_EV="pid $p, fd $(basename "$f"), -> $t"; break 2;; esac
+            done
+          done
+          if [ -z "$KVM_EV" ]; then
+            st host/KVM "**FAILED** after boot - no emulator process holds an open descriptor on /dev/kvm (accel-check exit $ARC)"
+            finish host/KVM
+          fi
+          echo "- KVM evidence: $KVM_EV" >> "$R"
+          if [ $ARC -ne 0 ]; then
+            st host/KVM "**FAILED** after boot - the process holds /dev/kvm but the emulator's acceleration check still reports no usable acceleration (exit $ARC)"
+            finish host/KVM
+          fi
+          st host/KVM "ok after boot - $KVM_EV and the acceleration check exits 0"
+
+          # ---- INSTALL ----
+          T0=$SECONDS
+          adb install -r -g "$APK" > "$OUT/install.log" 2>&1
+          RC=$?
+          if [ $RC -ne 0 ] || ! grep -q Success "$OUT/install.log"; then
+            st install "**FAILED** after $((SECONDS-T0))s: $(tr '\n' ' ' < "$OUT/install.log")"
+            finish install
+          fi
+          st install "ok in $((SECONDS-T0))s"
+
+          A2=$(ls "$SDK"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
+          PKG=$("$A2" dump badging "$APK" 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -1)
+          [ -n "$PKG" ] || PKG=$(adb shell pm list packages -3 | sed 's/package://' | tr -d '\r' | head -1)
+          COMP=$(adb shell cmd package resolve-activity --brief "$PKG" | tr -d '\r' | tail -1)
+          echo "- package: \`$PKG\`  launch component: \`$COMP\`" >> "$R"
+
+          # ---- LAUNCH ----
+          adb logcat -c || true
+          T0=$SECONDS
+          adb shell am start -W -n "$COMP" > "$OUT/launch.log" 2>&1
+          if ! grep -q "Status: ok" "$OUT/launch.log"; then
+            st launch "**FAILED** after $((SECONDS-T0))s: $(tr '\n' ' ' < "$OUT/launch.log")"
+            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+            finish launch
+          fi
+          st launch "ok ($(grep -m1 TotalTime "$OUT/launch.log" | tr -d '\r'))"
+
+          # ---- TAP on a settled screen, then record what changed ----
+          sleep 3
+          adb exec-out screencap -p > "$OUT/1-after-launch.png" 2>/dev/null || true
+          SETTLED=0; FG0=""
+          for i in 1 2 3 4 5; do
+            dump "$OUT/ui-settle-a.xml"; FG0=$(fg)
+            sleep 3
+            dump "$OUT/ui-settle-b.xml"
+            if [ -s "$OUT/ui-settle-a.xml" ] && cmp -s "$OUT/ui-settle-a.xml" "$OUT/ui-settle-b.xml"; then SETTLED=1; break; fi
+          done
+          if [ $SETTLED -ne 1 ]; then
+            st tap-and-change "**FAILED** - the screen never settled: two dumps 3s apart kept differing after 5 tries, so no tap was made"
+            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+            finish tap-and-change
+          fi
+          echo "- settled baseline: two identical UI dumps 3s apart ($(nodes "$OUT/ui-settle-b.xml") nodes)" >> "$R"
+          if ! grep -q "package=\"$PKG\"" "$OUT/ui-settle-b.xml" 2>/dev/null && ! printf '%s' "$FG0" | grep -q "$PKG"; then
+            st tap-and-change "**FAILED** - the settled screen is not the app's own UI (foreground: ${FG0:-unknown}), so no tap was made"
+            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+            finish tap-and-change
+          fi
+          COORD=$(coords "$OUT/ui-settle-b.xml")
+          if [ -z "$COORD" ]; then
+            st tap-and-change "**FAILED** - the settled screen has no clickable element to tap"
+            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+            finish tap-and-change
+          fi
+          set -- $COORD
+          TAPX=$1; TAPY=$2
+          adb shell input tap "$TAPX" "$TAPY" >/dev/null 2>&1
+          sleep 3
+          adb exec-out screencap -p > "$OUT/2-after-tap.png" 2>/dev/null || true
+          dump "$OUT/ui-after.xml"
+          FG1=$(fg)
+
+          UI_CHANGED=no; FG_CHANGED=no
+          cmp -s "$OUT/ui-settle-b.xml" "$OUT/ui-after.xml" || UI_CHANGED=yes
+          [ "$FG0" != "$FG1" ] && FG_CHANGED=yes
+          echo "- tap: single tap at $TAPX,$TAPY (centre of the first clickable element on the settled screen)" >> "$R"
+          echo "- what changed afterwards: UI tree $UI_CHANGED ($(nodes "$OUT/ui-settle-b.xml") nodes before, $(nodes "$OUT/ui-after.xml") after); foreground activity $FG_CHANGED (before: ${FG0:-unknown}; after: ${FG1:-unknown})" >> "$R"
+          echo "- causation: NOT established. This is an observed change after a tap, not proof that the tap caused it." >> "$R"
+          if [ "$UI_CHANGED" = no ] && [ "$FG_CHANGED" = no ]; then
+            st tap-and-change "**FAILED** - a tap was sent at $TAPX,$TAPY on a settled screen and nothing changed afterwards (UI tree identical, foreground identical)"
+            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+            finish tap-and-change
+          fi
+          st tap-and-change "ok - a tap was sent at $TAPX,$TAPY and a change was observed afterwards (UI tree changed: $UI_CHANGED, foreground changed: $FG_CHANGED); causation is not claimed"
+
+          # ---- EXPECTED OUTCOME, reported separately ----
+          # The only expected result defined for this default test APK: after the tap the app
+          # must still be the foreground app. No screen-specific expectation is defined.
+          echo "- expected outcome checked: \"the app is still the foreground app after the tap\"" >> "$R"
+          if printf '%s' "$FG1" | grep -q "$PKG"; then
+            echo "  result: verified (foreground after the tap: ${FG1:-unknown})" >> "$R"
+            echo "- expected outcomes: 1 defined, 1 verified, 0 failed" >> "$R"
+          else
+            echo "  result: **FAILED** (foreground after the tap: ${FG1:-unknown})" >> "$R"
+            echo "- expected outcomes: 1 defined, 0 verified, 1 failed" >> "$R"
+            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+            st expected-outcome "**FAILED** - the app was no longer the foreground app after the tap"
+            finish expected-outcome
+          fi
+          echo "- expected outcomes not defined: no screen-specific expectation exists for this APK, so nothing here says the tap did what a user would expect" >> "$R"
+
+          # ---- WATCH: crash, ANR, liveness ----
+          sleep "$WAIT_SECONDS"
+          PID=$(adb shell pidof "$PKG" | tr -d '\r')
+          adb exec-out screencap -p > "$OUT/3-final.png" 2>/dev/null || true
+          adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+          HITS=$(grep -nE "FATAL EXCEPTION|ANR in |Fatal signal|ActivityManager.*ANR" "$OUT/logcat.txt" 2>/dev/null | head -10)
+          if [ -n "$HITS" ]; then
+            st crash "**FAILED** - crash or ANR found in logcat:"
+            printf '%s\n' "$HITS" >> "$R"
+            finish crash-or-ANR
+          fi
+          st crash "ok - no FATAL EXCEPTION, ANR or fatal signal in logcat during the window"
+          if [ -z "$PID" ]; then
+            st alive "**FAILED** - the process is gone after ${WAIT_SECONDS}s"
+            finish process-died
+          fi
+          st alive "ok (pid $PID after ${WAIT_SECONDS}s)"
+
+          printf -- "- RESULT: PASS (host/KVM by open /dev/kvm descriptor, apk file, apk integrity, boot, install, launch, change observed after a tap, app still in foreground, no crash/ANR)\n" >> "$R"
+          echo "" >> "$R"
+          echo "## Limits of this report" >> "$R"
+          echo "- The logcat check catches app-level crashes (FATAL EXCEPTION), ANRs and native fatal signals that appear in the log buffer during the ${WAIT_SECONDS}s window after the tap." >> "$R"
+          echo "- It does not catch: silent wrong behaviour; rendering or GPU faults that are never written to the log; native crashes that produce no signal line; anything that happens after the window closes; and anything that is only visible on the screen." >> "$R"
+          echo "- A change after the tap is an observation, not proof of causation. Only one expected outcome is defined and checked (the app stays in the foreground); nothing here proves the tap did what a user would expect." >> "$R"
+          echo "- Screenshots show what was on screen at three moments only. Nothing here proves the app is correct, only that it installed, opened, stayed in the foreground after a tap and logged no crash." >> "$R"
+          echo
+          cat "$R"
+          TESTSCRIPT
+          bash -n run-test.sh
+          echo "run-test.sh written and syntax-checked"
+
+      - name: 4. Boot, install, launch, tap, watch
+        # pinned: reactivecircus/android-emulator-runner v2.38.0
+        # the action runs each line of `script` in its own `sh -c`, so the script lives in a file
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          WAIT_SECONDS: ${{ inputs.wait_seconds || '20' }}
+        with:
+          api-level: ${{ inputs.api_level || '35' }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-options: >-
+            -no-window -no-snapshot-load -no-snapshot-save -no-audio -no-boot-anim
+            -gpu swiftshader_indirect -memory 3072 -cores 2
+          script: bash run-test.sh
+
+      - name: 5. Finalise the report when the run died early
+        if: always()
+        run: |
+          R=apk-test-run/report.md
+          [ -f "$R" ] || { mkdir -p apk-test-run; printf '# APK test report\n\n## Stages\n' > "$R"; }
+          if ! grep -q "^- RESULT:" "$R"; then
+            echo "- STAGE boot: **FAILED** - the emulator never reached the test script (see the log of step 4)" >> "$R"
+            echo "- RESULT: FAIL (stage: boot)" >> "$R"
+          fi
+          echo "" >> "$R"
+          echo "Files: 1-after-launch.png, 2-after-tap.png, 3-final.png, ui-settle-a.xml, ui-settle-b.xml, ui-after.xml, logcat.txt, install.log, launch.log." >> "$R"
+          cat "$R"
+
+      - name: 6. Upload the report
+        if: always()
+        # pinned: actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: apk-test-report
+          path: apk-test-run/
+          retention-days: 14
