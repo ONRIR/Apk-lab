@@ -220,6 +220,11 @@ jobs:
           } >> "$R"
           { echo "directories:"; find gamedata -maxdepth 3 -type d; echo "big files:"; find gamedata -type f -iname '*.big' -printf '%p %s\n'; } > gamedata-layout.txt
           cp gamedata-layout.txt apk-test-run/ 2>/dev/null || true
+          if ! command -v tesseract >/dev/null 2>&1 || ! python3 -c "import PIL" >/dev/null 2>&1; then
+            sudo apt-get update -qq >/dev/null 2>&1
+            sudo apt-get install -y -qq tesseract-ocr python3-pil >/dev/null 2>&1 || true
+          fi
+          echo "- OCR tools installed before boot: tesseract $(command -v tesseract || echo missing), PIL $(python3 -c 'import PIL;print("ok")' 2>/dev/null || echo missing)" >> "$R"
           rm -f game.7z
           cat "$R"
 
@@ -501,11 +506,8 @@ jobs:
                   sleep 3
                   shot "g-menu-$N"
                 fi
-                if [ $N -eq 3 ]; then
-                  if ! command -v tesseract >/dev/null 2>&1 || ! python3 -c "import PIL" >/dev/null 2>&1; then
-                    sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq tesseract-ocr python3-pil >/dev/null 2>&1 || true
-                  fi
-                  echo "- OCR tools: tesseract $(command -v tesseract || echo missing), PIL $(python3 -c 'import PIL;print("ok")' 2>/dev/null || echo missing)" >> "$R"
+                if [ $N -eq 5 ]; then
+                  echo "- OCR tools at run time: tesseract $(command -v tesseract || echo missing), PIL $(python3 -c 'import PIL;print("ok")' 2>/dev/null || echo missing)" >> "$R"
                   ocr_shot(){ adb exec-out screencap -p > "$OUT/ocr-$1.png" 2>/dev/null || return 1; }
                   ocr_line(){ python3 "$WS/ocr.py" words "$OUT/ocr-$1.png" 2>/dev/null | awk -F'\t' '{printf "%s ", $1}'; }
                   ocr_tap(){
@@ -519,6 +521,12 @@ jobs:
                     T=$1; P=$2; NXT=$3; K=0
                     while [ $K -lt 3 ]; do
                       K=$((K+1))
+                      dump "$OUT/ui-$T-$K.xml"
+                      if python3 "$WS/ui.py" has "$OUT/ui-$T-$K.xml" "responding"; then
+                        echo "- an app-not-responding dialog is in front; tapping Wait before reading the game" >> "$R"
+                        ui_tap "$T-$K" "wait" || true
+                        sleep 6
+                      fi
                       ocr_shot "$T-$K" || return 1
                       echo "- OCR screen $T-$K: $(ocr_line "$T-$K")" >> "$R"
                       if ocr_tap "$T-$K" "$P"; then
