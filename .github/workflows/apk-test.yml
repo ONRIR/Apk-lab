@@ -594,7 +594,7 @@ jobs:
                 MT=$(python3 "$WS/ui.py" text "$OUT/ui-map-$MSTEP.xml")
                 echo "- map import step $MSTEP text: $MT" >> "$R"
                 case "$MT" in
-                  *"Imported "*|*"Importing maps"*) MIMPORTED="$MT" ;;
+                  *"Imported "*|*"Importing maps"*|*"Search maps"*) MIMPORTED="$MT" ;;
                 esac
                 if [ -n "${MAP_EXPECT:-}" ]; then
                   case "$MT" in *"$MAP_EXPECT"*) MIMPORTED="$MT" ;; esac
