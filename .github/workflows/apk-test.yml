@@ -539,8 +539,9 @@ jobs:
               MC=$(curl -sSL --retry 0 -o "$MZ" -w '%{http_code}' "$MAP_ZIP_URL" 2>/dev/null || echo 000)
               MSZ=$(stat -c%s "$MZ" 2>/dev/null || echo 0)
               echo "- map archive: http $MC, $MSZ bytes, sha256 $(sha256sum "$MZ" 2>/dev/null | cut -d' ' -f1)" >> "$R"
-              if [ "$MC" != "200" ] || [ "$MSZ" -lt 1000 ]; then
-                st map-import "**FAILED** - could not download the map archive (http $MC, $MSZ bytes)"
+              MAGIC=$(head -c 2 "$MZ" 2>/dev/null | od -An -c | tr -d ' \n')
+              if [ "$MC" != "200" ] || [ "$MSZ" -lt 1000 ] || [ "$MAGIC" != "PK" ]; then
+                st map-import "**FAILED** - the map archive did not arrive as a zip (http $MC, $MSZ bytes, first two bytes '$MAGIC'; a share page instead of the file is the usual cause)"
                 finish map-import
               fi
               echo "- map archive contents: $(unzip -l "$MZ" 2>/dev/null | awk 'NR>3 && $4 != "" {print $4}' | head -40 | tr '\n' ' ')" >> "$R"
