@@ -37,6 +37,10 @@ on:
         description: "Walkthrough mode: how many screenshots to take after launch, 4 seconds apart"
         required: false
         default: "5"
+      repackage:
+        description: "\"true\" rebuilds the APK with resources.arsc stored and re-signs it with a throwaway test key (Android 11+ refuses a compressed resources.arsc). The report says when this happened."
+        required: false
+        default: "false"
 
 jobs:
   test:
@@ -158,7 +162,7 @@ jobs:
           # Runs inside the emulator step: install, launch, tap once on a settled screen,
           # record what changed, watch for crash/ANR.
           set -uo pipefail
-          OUT=apk-test-run; R="$OUT/report.md"
+          OUT=apk-test-run; R="$OUT/report.md"; OUTABS="$PWD/$OUT"
           WS="${GITHUB_WORKSPACE:-$PWD}"
           APK="$WS/app.apk"
           st(){ printf -- "- STAGE %s: %s\n" "$1" "$2" >> "$R"; }
@@ -240,6 +244,33 @@ jobs:
             finish apk-integrity
           fi
           st apk-integrity "ok - signer certificate read after boot: $CERT"
+
+          # ---- optional repackage, only when asked for ----
+          if [ "${REPACKAGE:-false}" = "true" ]; then
+            if unzip -v "$APK" 2>/dev/null | awk '/resources\.arsc/{print $2}' | grep -q Defl; then
+              BT=$(dirname "$APKSIGNER")
+              rm -rf "$OUTABS/unpacked"; mkdir -p "$OUTABS/unpacked"
+              if ! ( cd "$OUTABS/unpacked" && unzip -q "$APK" && zip -q -r -X -0 "$OUTABS/app-repacked.apk" . ); then
+                st repackage "**FAILED** - could not rebuild the zip"; finish repackage
+              fi
+              if ! "$BT/zipalign" -p -f 4 "$OUTABS/app-repacked.apk" "$OUTABS/app-aligned.apk"; then
+                st repackage "**FAILED** - zipalign failed (looked for it at $BT/zipalign)"; finish repackage
+              fi
+              if ! keytool -genkeypair -keystore "$OUTABS/test.keystore" -storepass android -keypass android -alias t -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=APK Lab Test" >/dev/null 2>&1; then
+                st repackage "**FAILED** - could not create a throwaway signing key (keytool)"; finish repackage
+              fi
+              if ! "$APKSIGNER" sign --ks "$OUTABS/test.keystore" --ks-pass pass:android --key-pass pass:android --out "$OUTABS/app-signed.apk" "$OUTABS/app-aligned.apk"; then
+                st repackage "**FAILED** - apksigner could not sign the rebuilt APK"; finish repackage
+              fi
+              if [ ! -s "$OUTABS/app-signed.apk" ]; then
+                st repackage "**FAILED** - the rebuilt APK is missing after signing"; finish repackage
+              fi
+              APK="$OUTABS/app-signed.apk"
+              st repackage "resources.arsc was compressed, which Android 11+ refuses; the APK was rebuilt with it stored, aligned and re-signed with a throwaway debug key. The code is unchanged, but the signature is this test's, not the build's."
+            else
+              st repackage "not needed - resources.arsc is already stored"
+            fi
+          fi
 
           # ---- INSTALL ----
           T0=$SECONDS
@@ -404,6 +435,7 @@ jobs:
         env:
           WAIT_SECONDS: ${{ inputs.wait_seconds || '20' }}
           TAPS: ${{ inputs.taps || '' }}
+          REPACKAGE: ${{ inputs.repackage || 'false' }}
           FRAMES: ${{ inputs.frames || '5' }}
           APK_URL: ${{ inputs.apk_url || 'https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk' }}
           PIN_URL: "https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk"
