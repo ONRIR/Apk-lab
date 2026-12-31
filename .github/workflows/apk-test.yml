@@ -118,7 +118,7 @@ jobs:
           if [ -n "$CERT" ]; then
             echo "- apk signer cert sha256: \`$CERT\`" >> "$R"
           else
-            echo "- apk signer cert sha256: **not readable** (apksigner not found, or unsigned)" >> "$R"
+            echo "- apk signer cert sha256: **not checked at this stage** - the runner has no build-tools before the emulator step; the certificate is read and compared after boot, before install" >> "$R"
           fi
 
           if [ "$APK_URL" = "$PIN_URL" ]; then
@@ -132,7 +132,11 @@ jobs:
               echo "- RESULT: FAIL (stage: apk integrity)" >> "$R"
               exit 1
             fi
-            echo "- STAGE apk integrity: ok (sha256 and signer certificate match the pins in this workflow file)" >> "$R"
+            if [ -n "$CERT" ]; then
+              echo "- STAGE apk integrity: ok (sha256 and signer certificate match the pins in this workflow file)" >> "$R"
+            else
+              echo "- STAGE apk integrity: sha256 matches the pin; signer certificate NOT verified at this stage, it is read and compared after boot" >> "$R"
+            fi
             echo "  What this proves: the bytes installed are the bytes this workflow names. It does not prove the upstream source is trustworthy - the pin lives in the same file, so whoever can edit the file can change the pin." >> "$R"
           else
             echo "- STAGE apk integrity: hash logged only, NOT verified (custom apk_url, so no pin applies)" >> "$R"
@@ -194,6 +198,27 @@ jobs:
             finish host/KVM
           fi
           st host/KVM "ok after boot - $KVM_EV and the acceleration check exits 0"
+
+          # ---- APK signer certificate, read after boot (build-tools exist by now) ----
+          APKSIGNER=$(ls "$SDK"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          CERT=""
+          if [ -n "$APKSIGNER" ]; then
+            CERT=$("$APKSIGNER" verify --print-certs "$APK" 2>/dev/null | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1) || CERT=""
+          fi
+          echo "- apk signer cert sha256 (read after boot): \`${CERT:-unreadable}\`" >> "$R"
+          if [ -z "$APKSIGNER" ]; then
+            st apk-integrity "**FAILED** - apksigner not found after boot, so the signer certificate could not be verified"
+            finish apk-integrity
+          fi
+          if [ -z "$CERT" ]; then
+            st apk-integrity "**FAILED** - apksigner is present but the signer certificate could not be read (unsigned or corrupt APK)"
+            finish apk-integrity
+          fi
+          if [ "$APK_URL" = "$PIN_URL" ] && [ "$CERT" != "$PIN_CERT_SHA256" ]; then
+            st apk-integrity "**FAILED** - signer certificate does not match the pin (pinned $PIN_CERT_SHA256)"
+            finish apk-integrity
+          fi
+          st apk-integrity "ok - signer certificate read after boot: $CERT"
 
           # ---- INSTALL ----
           T0=$SECONDS
@@ -323,6 +348,9 @@ jobs:
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         env:
           WAIT_SECONDS: ${{ inputs.wait_seconds || '20' }}
+          APK_URL: ${{ inputs.apk_url || 'https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk' }}
+          PIN_URL: "https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk"
+          PIN_CERT_SHA256: "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
         with:
           api-level: ${{ inputs.api_level || '35' }}
           target: google_apis
