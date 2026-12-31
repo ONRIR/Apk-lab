@@ -506,7 +506,7 @@ jobs:
                   sleep 3
                   shot "g-menu-$N"
                 fi
-                if [ $N -eq 5 ]; then
+                if [ $N -eq 6 ]; then
                   echo "- OCR tools at run time: tesseract $(command -v tesseract || echo missing), PIL $(python3 -c 'import PIL;print("ok")' 2>/dev/null || echo missing)" >> "$R"
                   ocr_shot(){ adb exec-out screencap -p > "$OUT/ocr-$1.png" 2>/dev/null || return 1; }
                   ocr_line(){ python3 "$WS/ocr.py" words "$OUT/ocr-$1.png" 2>/dev/null | awk -F'\t' '{printf "%s ", $1}'; }
