@@ -26,9 +26,17 @@ on:
         required: false
         default: "35"
       wait_seconds:
-        description: "Seconds to watch the app after the tap"
+        description: "Seconds to watch the app after the last tap"
         required: false
         default: "20"
+      taps:
+        description: "Walkthrough mode: space separated x,y taps, e.g. \"540,1200 540,900\". Empty keeps the strict verify run."
+        required: false
+        default: ""
+      frames:
+        description: "Walkthrough mode: how many screenshots to take after launch, 4 seconds apart"
+        required: false
+        default: "5"
 
 jobs:
   test:
@@ -165,6 +173,9 @@ jobs:
 
           st boot "ok - the emulator reached the test script"
           echo "- device: $(adb shell getprop ro.product.model | tr -d '\r') / API $(adb shell getprop ro.build.version.sdk | tr -d '\r') / $(adb shell getprop ro.product.cpu.abi | tr -d '\r') / ro.kernel.qemu=$(adb shell getprop ro.kernel.qemu | tr -d '\r')" >> "$R"
+          echo "- emulator abilist: $(adb shell getprop ro.product.cpu.abilist | tr -d '\r')" >> "$R"
+          echo "- native bridge: $(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')" >> "$R"
+          echo "- translation libs on device: $(adb shell 'ls /system/lib64/libndk_translation* /system/lib/libndk_translation* /system/lib64/libhoudini* 2>/dev/null' | tr '\n' ' ' | tr -d '\r')" >> "$R"
 
           # ---- APK file: absolute path, never the working directory ----
           if [ ! -f "$APK" ]; then
@@ -245,6 +256,7 @@ jobs:
           [ -n "$PKG" ] || PKG=$(adb shell pm list packages -3 | sed 's/package://' | tr -d '\r' | head -1)
           COMP=$(adb shell cmd package resolve-activity --brief "$PKG" | tr -d '\r' | tail -1)
           echo "- package: \`$PKG\`  launch component: \`$COMP\`" >> "$R"
+          echo "- apk native ABIs: $("$A2" dump badging "$APK" 2>/dev/null | sed -n 's/^native-code: //p' | head -1)" >> "$R"
 
           # ---- LAUNCH ----
           adb logcat -c || true
@@ -257,69 +269,94 @@ jobs:
           fi
           st launch "ok ($(grep -m1 TotalTime "$OUT/launch.log" | tr -d '\r'))"
 
-          # ---- TAP on a settled screen, then record what changed ----
-          sleep 3
-          adb exec-out screencap -p > "$OUT/1-after-launch.png" 2>/dev/null || true
-          SETTLED=0; FG0=""
-          for i in 1 2 3 4 5; do
-            dump "$OUT/ui-settle-a.xml"; FG0=$(fg)
+          # ---- TWO MODES ----
+          # walkthrough (TAPS given): frames after launch, then each tap with a screenshot; never a pass/fail call
+          # verify (no TAPS): settle the screen, tap the first clickable element, require a change
+          K=0
+          if [ -n "${TAPS:-}" ]; then
             sleep 3
-            dump "$OUT/ui-settle-b.xml"
-            if [ -s "$OUT/ui-settle-a.xml" ] && cmp -s "$OUT/ui-settle-a.xml" "$OUT/ui-settle-b.xml"; then SETTLED=1; break; fi
-          done
-          if [ $SETTLED -ne 1 ]; then
-            st tap-and-change "**FAILED** - the screen never settled: two dumps 3s apart kept differing after 5 tries, so no tap was made"
-            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
-            finish tap-and-change
-          fi
-          echo "- settled baseline: two identical UI dumps 3s apart ($(nodes "$OUT/ui-settle-b.xml") nodes)" >> "$R"
-          if ! grep -q "package=\"$PKG\"" "$OUT/ui-settle-b.xml" 2>/dev/null && ! printf '%s' "$FG0" | grep -q "$PKG"; then
-            st tap-and-change "**FAILED** - the settled screen is not the app's own UI (foreground: ${FG0:-unknown}), so no tap was made"
-            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
-            finish tap-and-change
-          fi
-          COORD=$(coords "$OUT/ui-settle-b.xml")
-          if [ -z "$COORD" ]; then
-            st tap-and-change "**FAILED** - the settled screen has no clickable element to tap"
-            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
-            finish tap-and-change
-          fi
-          set -- $COORD
-          TAPX=$1; TAPY=$2
-          adb shell input tap "$TAPX" "$TAPY" >/dev/null 2>&1
-          sleep 3
-          adb exec-out screencap -p > "$OUT/2-after-tap.png" 2>/dev/null || true
-          dump "$OUT/ui-after.xml"
-          FG1=$(fg)
-
-          UI_CHANGED=no; FG_CHANGED=no
-          cmp -s "$OUT/ui-settle-b.xml" "$OUT/ui-after.xml" || UI_CHANGED=yes
-          [ "$FG0" != "$FG1" ] && FG_CHANGED=yes
-          echo "- tap: single tap at $TAPX,$TAPY (centre of the first clickable element on the settled screen)" >> "$R"
-          echo "- what changed afterwards: UI tree $UI_CHANGED ($(nodes "$OUT/ui-settle-b.xml") nodes before, $(nodes "$OUT/ui-after.xml") after); foreground activity $FG_CHANGED (before: ${FG0:-unknown}; after: ${FG1:-unknown})" >> "$R"
-          echo "- causation: NOT established. This is an observed change after a tap, not proof that the tap caused it." >> "$R"
-          if [ "$UI_CHANGED" = no ] && [ "$FG_CHANGED" = no ]; then
-            st tap-and-change "**FAILED** - a tap was sent at $TAPX,$TAPY on a settled screen and nothing changed afterwards (UI tree identical, foreground identical)"
-            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
-            finish tap-and-change
-          fi
-          st tap-and-change "ok - a tap was sent at $TAPX,$TAPY and a change was observed afterwards (UI tree changed: $UI_CHANGED, foreground changed: $FG_CHANGED); causation is not claimed"
-
-          # ---- EXPECTED OUTCOME, reported separately ----
-          # The only expected result defined for this default test APK: after the tap the app
-          # must still be the foreground app. No screen-specific expectation is defined.
-          echo "- expected outcome checked: \"the app is still the foreground app after the tap\"" >> "$R"
-          if printf '%s' "$FG1" | grep -q "$PKG"; then
-            echo "  result: verified (foreground after the tap: ${FG1:-unknown})" >> "$R"
-            echo "- expected outcomes: 1 defined, 1 verified, 0 failed" >> "$R"
+            N=1
+            while [ "$N" -le "${FRAMES:-5}" ]; do
+              adb exec-out screencap -p > "$OUT/frame-$N.png" 2>/dev/null || true
+              N=$((N+1))
+              if [ "$N" -le "${FRAMES:-5}" ]; then sleep 4; fi
+            done
+            st observe "ok - ${FRAMES:-5} screenshots after launch, 4s apart (frame-1.png .. frame-${FRAMES:-5}.png)"
+            for t in $TAPS; do
+              X=${t%,*}; Y=${t#*,}
+              K=$((K+1))
+              adb shell input tap "$X" "$Y" >/dev/null 2>&1
+              sleep 3
+              adb exec-out screencap -p > "$OUT/tap-$K-$X-$Y.png" 2>/dev/null || true
+              echo "- tap $K at $X,$Y -> tap-$K-$X-$Y.png" >> "$R"
+            done
+            st taps "ok - $K taps sent, one screenshot after each; this is observation, not a pass/fail judgement"
           else
-            echo "  result: **FAILED** (foreground after the tap: ${FG1:-unknown})" >> "$R"
-            echo "- expected outcomes: 1 defined, 0 verified, 1 failed" >> "$R"
-            adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
-            st expected-outcome "**FAILED** - the app was no longer the foreground app after the tap"
-            finish expected-outcome
+            # ---- TAP on a settled screen, then record what changed ----
+            sleep 3
+            adb exec-out screencap -p > "$OUT/1-after-launch.png" 2>/dev/null || true
+            SETTLED=0; FG0=""
+            for i in 1 2 3 4 5; do
+              dump "$OUT/ui-settle-a.xml"; FG0=$(fg)
+              sleep 3
+              dump "$OUT/ui-settle-b.xml"
+              if [ -s "$OUT/ui-settle-a.xml" ] && cmp -s "$OUT/ui-settle-a.xml" "$OUT/ui-settle-b.xml"; then SETTLED=1; break; fi
+            done
+            if [ $SETTLED -ne 1 ]; then
+              st tap-and-change "**FAILED** - the screen never settled: two dumps 3s apart kept differing after 5 tries, so no tap was made"
+              adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+              finish tap-and-change
+            fi
+            echo "- settled baseline: two identical UI dumps 3s apart ($(nodes "$OUT/ui-settle-b.xml") nodes)" >> "$R"
+            if ! grep -q "package=\"$PKG\"" "$OUT/ui-settle-b.xml" 2>/dev/null && ! printf '%s' "$FG0" | grep -q "$PKG"; then
+              st tap-and-change "**FAILED** - the settled screen is not the app's own UI (foreground: ${FG0:-unknown}), so no tap was made"
+              adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+              finish tap-and-change
+            fi
+            COORD=$(coords "$OUT/ui-settle-b.xml")
+            if [ -z "$COORD" ]; then
+              st tap-and-change "**FAILED** - the settled screen has no clickable element to tap"
+              adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+              finish tap-and-change
+            fi
+            set -- $COORD
+            TAPX=$1; TAPY=$2
+            adb shell input tap "$TAPX" "$TAPY" >/dev/null 2>&1
+            sleep 3
+            adb exec-out screencap -p > "$OUT/2-after-tap.png" 2>/dev/null || true
+            dump "$OUT/ui-after.xml"
+            FG1=$(fg)
+
+            UI_CHANGED=no; FG_CHANGED=no
+            cmp -s "$OUT/ui-settle-b.xml" "$OUT/ui-after.xml" || UI_CHANGED=yes
+            [ "$FG0" != "$FG1" ] && FG_CHANGED=yes
+            echo "- tap: single tap at $TAPX,$TAPY (centre of the first clickable element on the settled screen)" >> "$R"
+            echo "- what changed afterwards: UI tree $UI_CHANGED ($(nodes "$OUT/ui-settle-b.xml") nodes before, $(nodes "$OUT/ui-after.xml") after); foreground activity $FG_CHANGED (before: ${FG0:-unknown}; after: ${FG1:-unknown})" >> "$R"
+            echo "- causation: NOT established. This is an observed change after a tap, not proof that the tap caused it." >> "$R"
+            if [ "$UI_CHANGED" = no ] && [ "$FG_CHANGED" = no ]; then
+              st tap-and-change "**FAILED** - a tap was sent at $TAPX,$TAPY on a settled screen and nothing changed afterwards (UI tree identical, foreground identical)"
+              adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+              finish tap-and-change
+            fi
+            st tap-and-change "ok - a tap was sent at $TAPX,$TAPY and a change was observed afterwards (UI tree changed: $UI_CHANGED, foreground changed: $FG_CHANGED); causation is not claimed"
+
+            # ---- EXPECTED OUTCOME, reported separately ----
+            # The only expected result defined for this default test APK: after the tap the app
+            # must still be the foreground app. No screen-specific expectation is defined.
+            echo "- expected outcome checked: \"the app is still the foreground app after the tap\"" >> "$R"
+            if printf '%s' "$FG1" | grep -q "$PKG"; then
+              echo "  result: verified (foreground after the tap: ${FG1:-unknown})" >> "$R"
+              echo "- expected outcomes: 1 defined, 1 verified, 0 failed" >> "$R"
+            else
+              echo "  result: **FAILED** (foreground after the tap: ${FG1:-unknown})" >> "$R"
+              echo "- expected outcomes: 1 defined, 0 verified, 1 failed" >> "$R"
+              adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>/dev/null || true
+              st expected-outcome "**FAILED** - the app was no longer the foreground app after the tap"
+              finish expected-outcome
+            fi
+            echo "- expected outcomes not defined: no screen-specific expectation exists for this APK, so nothing here says the tap did what a user would expect" >> "$R"
+
           fi
-          echo "- expected outcomes not defined: no screen-specific expectation exists for this APK, so nothing here says the tap did what a user would expect" >> "$R"
 
           # ---- WATCH: crash, ANR, liveness ----
           sleep "$WAIT_SECONDS"
@@ -339,13 +376,21 @@ jobs:
           fi
           st alive "ok (pid $PID after ${WAIT_SECONDS}s)"
 
-          printf -- "- RESULT: PASS (host/KVM by open /dev/kvm descriptor, apk file, apk integrity, boot, install, launch, change observed after a tap, app still in foreground, no crash/ANR)\n" >> "$R"
+          if [ -n "${TAPS:-}" ]; then
+            printf -- "- RESULT: COMPLETED (walkthrough: host/KVM, apk file, apk integrity, boot, install, launch, %s taps, no crash/ANR in the watched window)\n" "$K" >> "$R"
+          else
+            printf -- "- RESULT: PASS (host/KVM by open /dev/kvm descriptor, apk file, apk integrity, boot, install, launch, change observed after a tap, app still in foreground, no crash/ANR)\n" >> "$R"
+          fi
           echo "" >> "$R"
           echo "## Limits of this report" >> "$R"
           echo "- The logcat check catches app-level crashes (FATAL EXCEPTION), ANRs and native fatal signals that appear in the log buffer during the ${WAIT_SECONDS}s window after the tap." >> "$R"
           echo "- It does not catch: silent wrong behaviour; rendering or GPU faults that are never written to the log; native crashes that produce no signal line; anything that happens after the window closes; and anything that is only visible on the screen." >> "$R"
-          echo "- A change after the tap is an observation, not proof of causation. Only one expected outcome is defined and checked (the app stays in the foreground); nothing here proves the tap did what a user would expect." >> "$R"
-          echo "- Screenshots show what was on screen at three moments only. Nothing here proves the app is correct, only that it installed, opened, stayed in the foreground after a tap and logged no crash." >> "$R"
+          if [ -n "${TAPS:-}" ]; then
+            echo "- Walkthrough mode: the screenshots show what was on screen at the sampled moments only. A tap that produced no visible change is not reported as a failure, and nothing here proves the app works." >> "$R"
+          else
+            echo "- A change after the tap is an observation, not proof of causation. Only one expected outcome is defined and checked (the app stays in the foreground); nothing here proves the tap did what a user would expect." >> "$R"
+            echo "- Screenshots show what was on screen at three moments only. Nothing here proves the app is correct, only that it installed, opened, stayed in the foreground after a tap and logged no crash." >> "$R"
+          fi
           echo
           cat "$R"
           TESTSCRIPT
@@ -358,6 +403,8 @@ jobs:
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         env:
           WAIT_SECONDS: ${{ inputs.wait_seconds || '20' }}
+          TAPS: ${{ inputs.taps || '' }}
+          FRAMES: ${{ inputs.frames || '5' }}
           APK_URL: ${{ inputs.apk_url || 'https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk' }}
           PIN_URL: "https://f-droid.org/repo/org.fdroid.fdroid_2000053.apk"
           PIN_CERT_SHA256: "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab"
@@ -382,7 +429,7 @@ jobs:
             echo "- RESULT: FAIL (stage: boot)" >> "$R"
           fi
           echo "" >> "$R"
-          echo "Files: 1-after-launch.png, 2-after-tap.png, 3-final.png, ui-settle-a.xml, ui-settle-b.xml, ui-after.xml, logcat.txt, install.log, launch.log." >> "$R"
+          echo "Files: any frame-*.png, tap-*.png, 1-after-launch.png, 2-after-tap.png, 3-final.png, ui-*.xml, logcat.txt, install.log, launch.log." >> "$R"
           cat "$R"
 
       - name: 6. Upload the report
