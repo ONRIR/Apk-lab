@@ -352,6 +352,11 @@ jobs:
           COMP=$(adb shell cmd package resolve-activity --brief "$PKG" | tr -d '\r' | tail -1)
           echo "- package: \`$PKG\`  launch component: \`$COMP\`" >> "$R"
           echo "- apk native ABIs: $("$A2" dump badging "$APK" 2>/dev/null | sed -n 's/^native-code: //p' | head -1)" >> "$R"
+          # The launcher asks for "All files access" through Settings, and changing that appop
+          # kills the app (ActivityManager: Killing ... MANAGE_EXTERNAL_STORAGE changed).
+          # Grant it here instead, so the app opens its own folder browser.
+          adb shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1
+          echo "- all-files access granted with appops: $(adb shell appops get "$PKG" MANAGE_EXTERNAL_STORAGE 2>/dev/null | tr -d '\r')" >> "$R"
 
           # ---- LAUNCH ----
           adb logcat -c || true
@@ -433,8 +438,11 @@ jobs:
                 ui_tap "pick-$S" "download" || true
               elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "show roots"; then
                 ui_tap "pick-$S" "show roots" || true
-              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "allow"; then
-                ui_tap "pick-$S" "allow" || true
+              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "all files access"; then
+                echo "- picker step $S: the system 'All files access' screen is in front; toggling its switch and going back" >> "$R"
+                if C=$(python3 "$WS/ui.py" toggle "$OUT/ui-pick-$S.xml"); then adb shell input tap $C >/dev/null 2>&1; echo "- tapped the switch at $C" >> "$R"; fi
+                sleep 3
+                adb shell input keyevent 4 >/dev/null 2>&1
               else
                 echo "- picker step $S: none of the expected controls (Use this folder / GeneralsZH / Download / Show roots / Allow) is on screen, stopping" >> "$R"
                 break
@@ -447,7 +455,15 @@ jobs:
             ui_text g3
 
             # launch the game and watch it
-            if ui_tap g3 "launch game"; then :; elif ui_tap g1 "launch game"; then :; else echo "- no 'Launch Game' control found, so nothing was pressed" >> "$R"; fi
+            dump "$OUT/ui-before-launch.xml"
+            PFG=$(python3 "$WS/ui.py" pkg "$OUT/ui-before-launch.xml")
+            if [ "$PFG" != "$PKG" ]; then
+              echo "- the app is not in front before Launch Game (ui package in front: ${PFG:-unknown}), bringing it back" >> "$R"
+              adb shell am start -W -n "$COMP" > "$OUT/game-relaunch2.log" 2>&1
+              sleep 6
+            fi
+            ui_text g4
+            if ui_tap g4 "launch game"; then :; elif ui_tap g3 "launch game"; then :; elif ui_tap g1 "launch game"; then :; else echo "- no 'Launch Game' control found, so nothing was pressed" >> "$R"; fi
             echo "- watching the screen for ${GAME_LAUNCH_SECONDS}s after Launch Game, one screenshot every 5s" >> "$R"
             N=0
             END=$((SECONDS+GAME_LAUNCH_SECONDS))
@@ -667,6 +683,15 @@ jobs:
                       if pat in label(n).lower():
                           print("yes")
                           return 0
+                  return 1
+              if cmd == "toggle":
+                  for n in ns:
+                      cls = (n.get("class") or "")
+                      if n.get("checkable") == "true" or "Switch" in cls or "ToggleButton" in cls:
+                          b = bounds(n)
+                          if b:
+                              print("%d %d" % b)
+                              return 0
                   return 1
               if cmd == "tap":
                   for n in ns:
