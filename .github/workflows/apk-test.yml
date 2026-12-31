@@ -718,6 +718,7 @@ jobs:
                   sleep 3
                   shot "g-menu-$N"
                 fi
+                if [ $N -eq 6 ] && [ -n "${MAP_PLAN:-}" ]; then
                   # ---- MAP LOOP: one map per entry (row:players:name), every seat filled,
                   # a frame of the filled setup before PLAY GAME, and one frame of the live match ----
                   cat > /tmp/seatocr.py <<'SEATEOF'
