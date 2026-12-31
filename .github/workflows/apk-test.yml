@@ -428,39 +428,46 @@ jobs:
               echo "- the launcher no longer shows 'not set' after the push, so no picker was needed" >> "$R"
             fi
 
-            # drive the folder picker: 10 steps, each one action, highest-priority match first
+            # drive the app's own folder picker: read the current path, go into Download then
+            # GeneralsZH, and only then tap Use This Folder. Nothing is tapped blind.
             S=0
-            while [ $S -lt 10 ]; do
+            while [ $S -lt 12 ]; do
               S=$((S+1))
               dump "$OUT/ui-pick-$S.xml"
               [ -s "$OUT/ui-pick-$S.xml" ] || { echo "- picker step $S: no UI dump, stopping the picker walk" >> "$R"; break; }
               P=$(python3 "$WS/ui.py" pkg "$OUT/ui-pick-$S.xml")
-              echo "- picker step $S text: $(python3 "$WS/ui.py" text "$OUT/ui-pick-$S.xml") (ui package: ${P:-unknown})" >> "$R"
-              if [ "$P" = "$PKG" ] && ! python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "use this folder"; then
-                echo "- picker step $S: back in the app, so the picker walk ends" >> "$R"
+              PICKPATH=$(python3 "$WS/ui.py" path "$OUT/ui-pick-$S.xml")
+              echo "- picker step $S: path '${PICKPATH:-unknown}' text: $(python3 "$WS/ui.py" text "$OUT/ui-pick-$S.xml")" >> "$R"
+              if [ "$P" = "$PKG" ] && ! python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "select game folder"; then
+                echo "- picker step $S: the picker is gone and the app is in front, ending the walk" >> "$R"
                 break
               fi
-              if python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "use this folder"; then
-                ui_tap "pick-$S" "use this folder" || true
-              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "generalszh"; then
+              case "$PICKPATH" in
+                */GeneralsZH)
+                  echo "- picker step $S: inside the game folder, tapping Use This Folder" >> "$R"
+                  ui_tap "pick-$S" "use this folder" || true
+                  sleep 4
+                  shot "g-folder-chosen"
+                  break ;;
+              esac
+              if python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "generalszh"; then
                 ui_tap "pick-$S" "generalszh" || true
               elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "download"; then
                 ui_tap "pick-$S" "download" || true
-              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "show roots"; then
-                ui_tap "pick-$S" "show roots" || true
-              elif python3 "$WS/ui.py" has "$OUT/ui-pick-$S.xml" "all files access"; then
-                echo "- picker step $S: the system 'All files access' screen is in front; toggling its switch and going back" >> "$R"
-                if C=$(python3 "$WS/ui.py" toggle "$OUT/ui-pick-$S.xml"); then adb shell input tap $C >/dev/null 2>&1; echo "- tapped the switch at $C" >> "$R"; fi
-                sleep 3
-                adb shell input keyevent 4 >/dev/null 2>&1
               else
-                echo "- picker step $S: none of the expected controls (Use this folder / GeneralsZH / Download / Show roots / Allow) is on screen, stopping" >> "$R"
+                echo "- picker step $S: neither 'Download' nor 'GeneralsZH' is listed here, stopping the walk" >> "$R"
                 break
               fi
-              sleep 4
+              sleep 3
               shot "g-pick-$S"
             done
-            sleep 4
+            sleep 3
+            dump "$OUT/ui-after-picker.xml"
+            if python3 "$WS/ui.py" has "$OUT/ui-after-picker.xml" "select game folder"; then
+              echo "- the folder picker is still open after the walk; cancelling it before Launch Game" >> "$R"
+              ui_tap "after-picker" "cancel" || true
+              sleep 3
+            fi
             shot g3-after-picker
             ui_text g3
 
@@ -699,6 +706,13 @@ jobs:
                           print("yes")
                           return 0
                   return 1
+              if cmd == "path":
+                  for n in ns:
+                      t = (n.get("text") or "").strip()
+                      if t.startswith("/storage") or t.startswith("/sdcard"):
+                          print(t)
+                          return 0
+                  return 0
               if cmd == "toggle":
                   for n in ns:
                       cls = (n.get("class") or "")
