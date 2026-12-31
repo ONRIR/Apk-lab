@@ -546,8 +546,8 @@ jobs:
                     return 1
                   }
                   tap_step menu "SOLO" "SKIRMISH" || echo "- could not open Solo Play" >> "$R"
-                  tap_step solo "SKIRMISH" "START" || echo "- could not open Skirmish" >> "$R"
-                  tap_step setup "START" "" || echo "- could not press Start" >> "$R"
+                  tap_step solo "SKIRMISH" "PLAY GAME" || echo "- could not open Skirmish" >> "$R"
+                  tap_step setup "PLAY GAME" "" || echo "- could not press Play Game" >> "$R"
                   sleep 5
                   shot "g-after-start"
                 fi
