@@ -54,6 +54,10 @@ on:
         description: "Optional: URL of one zip of maps (one folder per map, each with <name>.map + <name>.tga + <name>.map.str). When set, the run unpacks it, pushes the map folders to /sdcard/Download/maps, and imports them through the launcher's own Maps library folder import, then records what the library shows."
         required: false
         default: ""
+      map_plan:
+        description: "Optional: space separated \"row:name\" entries, e.g. \"18:ZZ_Tidal_Delta_8P 1:ZZ_Switchback_Gorge_3P\". The run then loops over them: for each one it relaunches the game, selects that list row in the in-game Select Map dialog, fills every seat with a computer, starts the match, gates on the clock, and pans the camera across nine minimap positions with a frame each. The row is the position in the in-game list, which sorts by player count then name."
+        required: false
+        default: ""
       map_expect_name:
         description: "Optional: a map name that must appear in the launcher's map library after the import, e.g. \"Tidal Delta\". The run fails at stage map-import when it is missing."
         required: false
@@ -714,7 +718,68 @@ jobs:
                   sleep 3
                   shot "g-menu-$N"
                 fi
-                if [ $N -eq 6 ] && [ -n "${BLIND_SEQ:-}" ]; then
+                if [ $N -eq 6 ] && [ -n "${MAP_PLAN:-}" ]; then
+                  # ---- MAP LOOP: every map in MAP_PLAN, seats filled, camera panned, one frame each ----
+                  MAPI=0
+                  for entry in $MAP_PLAN; do
+                    MAPI=$((MAPI+1))
+                    MROW=${entry%%:*}
+                    MNAME=${entry#*:}
+                    echo "- map $MAPI: $MNAME (in-game list row $MROW)" >> "$R"
+                    adb shell am force-stop "$PKG" >/dev/null 2>&1; sleep 2
+                    adb shell am start -W -n "$COMP" >/dev/null 2>&1; sleep 9
+                    dump "$OUT/ui-mp-$MAPI-home.xml"
+                    if ! ui_tap "mp-$MAPI-home" "launch game"; then
+                      echo "- map $MAPI ($MNAME): no Launch Game control on the launcher, skipping this map" >> "$R"
+                      continue
+                    fi
+                    sleep 14
+                    adb shell input tap 1884 240; sleep 9
+                    adb shell input tap 1882 528; sleep 14
+                    adb shell input tap 1935 525; sleep 10
+                    shot "g-m$MAPI-list"
+                    K=0; while [ $K -lt 30 ]; do adb shell input tap 1745 270; sleep 0.35; K=$((K+1)); done
+                    if [ "$MROW" -le 12 ]; then MDOWN=$((MROW-1)); MPOS=1; else MDOWN=25; MPOS=$((MROW-12)); fi
+                    K=0; while [ $K -lt $MDOWN ]; do adb shell input tap 1738 513; sleep 0.35; K=$((K+1)); done
+                    MROWY=$((285 + 35*(MPOS-1)))
+                    adb shell input tap 1157 $MROWY; sleep 8
+                    shot "g-m$MAPI-row"
+                    adb shell input tap 1968 454; sleep 8
+                    shot "g-m$MAPI-setup"
+                    adb shell input tap 1412 223; sleep 4; adb shell input tap 1412 299; sleep 4
+                    adb shell input tap 1640 223; sleep 4; adb shell input tap 1640 300; sleep 4
+                    for RY in 303 343 383 423 463 503; do
+                      adb shell input tap 560 $RY; sleep 4
+                      adb shell input tap 560 $((RY+113)); sleep 4
+                    done
+                    shot "g-m$MAPI-seats"
+                    adb shell input tap 529 956; sleep 12
+                    MC0=$SECONDS; MOK=0
+                    while [ $((SECONDS-MC0)) -lt 300 ]; do
+                      adb exec-out screencap -p > "$OUT/m$MAPI-clock-a.png" 2>/dev/null || true
+                      sleep 5
+                      adb exec-out screencap -p > "$OUT/m$MAPI-clock-b.png" 2>/dev/null || true
+                      if python3 /tmp/clock.py "$OUT/m$MAPI-clock-a.png" "$OUT/m$MAPI-clock-b.png" > "$OUT/m$MAPI-clock.txt" 2>&1; then MOK=1; break; fi
+                      sleep 5
+                    done
+                    if [ "$MOK" != "1" ]; then
+                      echo "- map $MAPI ($MNAME): NO live match, no advancing clock within 300s" >> "$R"
+                      MATCHVERDICT="map $MNAME did NOT reach a live match"
+                      shot "g-m$MAPI-nomatch"
+                      continue
+                    fi
+                    MATCHVERDICT="live match verified on $MNAME, clock present and advancing ($(cat "$OUT/m$MAPI-clock.txt"))"
+                    echo "- map $MAPI ($MNAME): $MATCHVERDICT" >> "$R"
+                    MP=0
+                    for PP in 170,850 266,850 360,850 170,922 266,922 360,922 170,1000 266,1000 360,1000; do
+                      MP=$((MP+1))
+                      adb shell input tap ${PP%,*} ${PP#*,}; sleep 6
+                      shot "g-m$MAPI-pan$MP"
+                    done
+                  done
+                  echo "- map loop finished: $MAPI map(s) attempted" >> "$R"
+                fi
+                if [ $N -eq 6 ] && [ -n "${BLIND_SEQ:-}" ] && [ -z "${MAP_PLAN:-}" ]; then
                   echo "- blind sequence, no screen reading: ${BLIND_SEQ}" >> "$R"
                   B=0
                   MATCHVERDICT="live match NOT verified (the sequence carried no clock check)"
@@ -1239,6 +1304,7 @@ jobs:
           GAME_MODE: ${{ inputs.game_url != '' }}
           MAP_ZIP_URL: ${{ inputs.map_zip_url || '' }}
           MAP_EXPECT: ${{ inputs.map_expect_name || '' }}
+          MAP_PLAN: ${{ inputs.map_plan || '' }}
           GAME_LAUNCH_SECONDS: ${{ inputs.game_launch_seconds || '150' }}
           EXTRA_TAPS: ${{ inputs.extra_taps || '' }}
           BLIND_SEQ: ${{ inputs.blind_sequence || '' }}
