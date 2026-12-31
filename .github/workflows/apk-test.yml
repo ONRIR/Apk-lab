@@ -205,13 +205,13 @@ jobs:
           {
             echo "## Extracted game data"
             echo '```'
-            echo "top level: $(ls -1 gamedata | head -5 | tr '\n' ' ')"
+            echo "top level: $(ls -1 gamedata | awk 'NR<=5' | tr '\n' ' ')"
             echo "files: $(find gamedata -type f | wc -l), bytes: $(du -sb gamedata | cut -f1)"
             echo "count of .big files: $(find gamedata -type f -iname '*.big' | wc -l)"
             echo "first 12 .big files (name size):"
-            find gamedata -type f -iname '*.big' -printf '%f %s\n' | sort | head -12
+            find gamedata -type f -iname '*.big' -printf '%f %s\n' | sort | awk 'NR<=12'
             echo "largest 8 files:"
-            find gamedata -type f -printf '%s %p\n' | sort -rn | head -8
+            find gamedata -type f -printf '%s %p\n' | sort -rn | awk 'NR<=8'
             echo '```'
           } >> "$R"
           { echo "directories:"; find gamedata -maxdepth 3 -type d; echo "big files:"; find gamedata -type f -iname '*.big' -printf '%p %s\n'; } > gamedata-layout.txt
@@ -379,9 +379,14 @@ jobs:
             echo "- game data on the runner: $GD, $GBYTES bytes, $(find "$GD" -type f | wc -l) files" >> "$R"
             echo "- emulator storage before the push: $(adb shell df -h /data 2>/dev/null | tail -1 | tr -d '\r')" >> "$R"
             DEST=/sdcard/Download/GeneralsZH
+            SRC="$GD"
+            TOPN=$(ls -1 "$GD" | wc -l)
+            TOP1=$(ls -1 "$GD" | awk 'NR==1')
+            if [ "$TOPN" = "1" ] && [ -d "$GD/$TOP1" ]; then SRC="$GD/$TOP1"; echo "- the archive has one top-level folder, so its contents are pushed without that extra level: $TOP1" >> "$R"; fi
+            echo "- pushing from: $SRC" >> "$R"
             adb shell mkdir -p "$DEST" >/dev/null 2>&1
             T0=$SECONDS
-            adb push "$GD/." "$DEST/" > "$OUT/game-push.log" 2>&1
+            adb push "$SRC/." "$DEST/" > "$OUT/game-push.log" 2>&1
             RC=$?
             PUSHED=$(adb shell "find $DEST -type f 2>/dev/null | wc -l" | tr -d '\r')
             echo "- adb push exit $RC after $((SECONDS-T0))s; files now under $DEST on the device: $PUSHED" >> "$R"
