@@ -518,6 +518,12 @@ jobs:
                   echo "- blind sequence, no screen reading: ${BLIND_SEQ}" >> "$R"
                   B=0
                   for item in $BLIND_SEQ; do
+                    case "$item" in
+                      wait:*)
+                        echo "- blind wait ${item#wait:}s (no tap)" >> "$R"
+                        sleep "${item#wait:}"
+                        continue ;;
+                    esac
                     B=$((B+1))
                     BX=${item%%:*}; BW=${item#*:}
                     BY=${BX#*,}; BX=${BX%,*}
