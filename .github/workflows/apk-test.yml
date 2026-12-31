@@ -201,9 +201,18 @@ jobs:
 
           # ---- APK signer certificate, read after boot (build-tools exist by now) ----
           APKSIGNER=$(ls "$SDK"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
-          CERT=""
+          # apksigner is a Java tool: give it a JDK even when the step has no JAVA_HOME
+          JAVABIN=$(command -v java 2>/dev/null || true)
+          if [ -z "$JAVABIN" ]; then for j in /usr/lib/jvm/*/bin/java /opt/java/*/bin/java; do [ -x "$j" ] && JAVABIN=$j && break; done; fi
+          [ -n "$JAVABIN" ] && export JAVA_HOME=$(dirname "$(dirname "$JAVABIN")")
+          echo "- apksigner: ${APKSIGNER:-not found}; java: ${JAVABIN:-not found}; JAVA_HOME: ${JAVA_HOME:-unset}" >> "$R"
+          CERT=""; CERT_OUT=""
           if [ -n "$APKSIGNER" ]; then
-            CERT=$("$APKSIGNER" verify --print-certs "$APK" 2>/dev/null | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1) || CERT=""
+            CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK" 2>&1) || true
+            CERT=$(printf '%s' "$CERT_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1)
+          fi
+          if [ -z "$CERT" ]; then
+            echo "- apksigner output when the certificate could not be read (first 3 lines): $(printf '%s' "$CERT_OUT" | head -3 | tr '\n' ' ')" >> "$R"
           fi
           echo "- apk signer cert sha256 (read after boot): \`${CERT:-unreadable}\`" >> "$R"
           if [ -z "$APKSIGNER" ]; then
