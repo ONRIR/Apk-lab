@@ -50,6 +50,14 @@ on:
         description: "Optional: exact size of the game archive in bytes; the download stage fails when the file does not match."
         required: false
         default: ""
+      map_zip_url:
+        description: "Optional: URL of one zip of maps (one folder per map, each with <name>.map + <name>.tga + <name>.map.str). When set, the run pushes the zip to the device and imports it through the launcher's own Maps library, then records what the library shows."
+        required: false
+        default: ""
+      map_expect_name:
+        description: "Optional: a map name that must appear in the launcher's map library after the import, e.g. \"Tidal Delta\". The run fails at stage map-import when it is missing."
+        required: false
+        default: ""
       blind_sequence:
         description: "When game_url is set: space separated x,y:wait taps sent with no screen reading at all, e.g. \"1884,240:12 1882,528:12 529,956:20\". Each tap is followed by a screenshot, then the fixed wait. Overrides the OCR chain."
         required: false
@@ -525,6 +533,84 @@ jobs:
             shot g3-after-picker
             ui_text g3
 
+            # ---- MAP IMPORT: push the zip and let the app's own Maps library install it ----
+            if [ -n "${MAP_ZIP_URL:-}" ]; then
+              MZ="$OUT/maps.zip"
+              MC=$(curl -sSL --retry 0 -o "$MZ" -w '%{http_code}' "$MAP_ZIP_URL" 2>/dev/null || echo 000)
+              MSZ=$(stat -c%s "$MZ" 2>/dev/null || echo 0)
+              echo "- map archive: http $MC, $MSZ bytes, sha256 $(sha256sum "$MZ" 2>/dev/null | cut -d' ' -f1)" >> "$R"
+              if [ "$MC" != "200" ] || [ "$MSZ" -lt 1000 ]; then
+                st map-import "**FAILED** - could not download the map archive (http $MC, $MSZ bytes)"
+                finish map-import
+              fi
+              echo "- map archive contents: $(unzip -l "$MZ" 2>/dev/null | awk 'NR>3 && $4 != "" {print $4}' | head -40 | tr '\n' ' ')" >> "$R"
+              adb push "$MZ" /sdcard/Download/maps.zip > "$OUT/map-push.log" 2>&1
+              echo "- map archive on the device: $(adb shell ls -l /sdcard/Download/maps.zip 2>&1 | tr -d '\r')" >> "$R"
+              # open the Maps tab, then walk the library's own import flow by its on-screen text
+              dump "$OUT/ui-maps-0.xml"
+              ui_tap maps-0 "maps" || echo "- no 'Maps' tab was found on the launcher" >> "$R"
+              sleep 5
+              shot g-maps-tab
+              MSTEP=0
+              MIMPORTED=""
+              while [ $MSTEP -lt 10 ]; do
+                MSTEP=$((MSTEP+1))
+                dump "$OUT/ui-map-$MSTEP.xml"
+                MT=$(python3 "$WS/ui.py" text "$OUT/ui-map-$MSTEP.xml")
+                echo "- map import step $MSTEP text: $MT" >> "$R"
+                case "$MT" in
+                  *"Imported "*|*"Importing maps"*) MIMPORTED="$MT" ;;
+                esac
+                if [ -n "$MIMPORTED" ] && [ $MSTEP -gt 1 ]; then
+                  echo "- the launcher reported the import: $MT" >> "$R"
+                  break
+                fi
+                if python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "maps.zip"; then
+                  ui_tap "map-$MSTEP" "maps.zip" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "import map files"; then
+                  ui_tap "map-$MSTEP" "import map files" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "browse and import"; then
+                  ui_tap "map-$MSTEP" "browse and import" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "add maps"; then
+                  ui_tap "map-$MSTEP" "add maps" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "download"; then
+                  ui_tap "map-$MSTEP" "download" || true
+                elif python3 "$WS/ui.py" has "$OUT/ui-map-$MSTEP.xml" "show my maps"; then
+                  ui_tap "map-$MSTEP" "show my maps" || true
+                else
+                  echo "- map import step $MSTEP: no known control on this screen, stopping the walk" >> "$R"
+                  break
+                fi
+                sleep 5
+                shot "g-map-$MSTEP"
+              done
+              # back to the library list and record what it holds
+              dump "$OUT/ui-map-lib.xml"
+              if python3 "$WS/ui.py" has "$OUT/ui-map-lib.xml" "show my maps"; then
+                ui_tap map-lib "show my maps" || true
+                sleep 4
+                dump "$OUT/ui-map-lib.xml"
+              fi
+              MLIB=$(python3 "$WS/ui.py" text "$OUT/ui-map-lib.xml")
+              echo "- map library after the import: $MLIB" >> "$R"
+              shot g-maps-library
+              if [ -n "${MAP_EXPECT:-}" ]; then
+                if printf '%s' "$MLIB" | grep -qiF "$MAP_EXPECT"; then
+                  st map-import "ok - the library lists '$MAP_EXPECT' after importing the zip"
+                else
+                  st map-import "**FAILED** - '$MAP_EXPECT' is not in the library after the import; the library reads: $MLIB"
+                  finish map-import
+                fi
+              else
+                st map-import "ok - the import walk finished; the library reads: $MLIB"
+              fi
+              # the game reads the library from its own Maps folder; leave the app on Home for Launch Game
+              dump "$OUT/ui-maps-home.xml"
+              if python3 "$WS/ui.py" has "$OUT/ui-maps-home.xml" "home"; then ui_tap maps-home "home" || true; sleep 3; fi
+              shot g3b-after-map-import
+              ui_text g3b
+            fi
+
             # launch the game and watch it
             dump "$OUT/ui-before-launch.xml"
             PFG=$(python3 "$WS/ui.py" pkg "$OUT/ui-before-launch.xml")
@@ -857,11 +943,16 @@ jobs:
                           return 0
                   return 0
               pat = (sys.argv[3] if len(sys.argv) > 3 else "").lower()
+              # An exact label wins over a substring. The launcher's Home screen has a
+              # paragraph containing "maps" while the Maps tab is the label "Maps", so a
+              # substring-first tap hit the paragraph and nothing happened.
+              exact = [n for n in ns if label(n).lower() == pat]
+              sub = [n for n in ns if pat in label(n).lower()]
+              cands = exact or sub
               if cmd == "has":
-                  for n in ns:
-                      if pat in label(n).lower():
-                          print("yes")
-                          return 0
+                  if cands:
+                      print("yes")
+                      return 0
                   return 1
               if cmd == "path":
                   for n in ns:
@@ -880,12 +971,11 @@ jobs:
                               return 0
                   return 1
               if cmd == "tap":
-                  for n in ns:
-                      if pat in label(n).lower():
-                          b = bounds(n)
-                          if b:
-                              print("%d %d" % b)
-                              return 0
+                  for n in cands:
+                      b = bounds(n)
+                      if b:
+                          print("%d %d" % b)
+                          return 0
                   return 1
               return 2
 
@@ -1070,6 +1160,8 @@ jobs:
           REPACKAGE: ${{ inputs.repackage || 'false' }}
           FRAMES: ${{ inputs.frames || '5' }}
           GAME_MODE: ${{ inputs.game_url != '' }}
+          MAP_ZIP_URL: ${{ inputs.map_zip_url || '' }}
+          MAP_EXPECT: ${{ inputs.map_expect_name || '' }}
           GAME_LAUNCH_SECONDS: ${{ inputs.game_launch_seconds || '150' }}
           EXTRA_TAPS: ${{ inputs.extra_taps || '' }}
           BLIND_SEQ: ${{ inputs.blind_sequence || '' }}
