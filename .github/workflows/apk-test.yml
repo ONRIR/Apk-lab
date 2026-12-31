@@ -357,11 +357,11 @@ jobs:
           # Grant it here instead, so the app opens its own folder browser.
           for form in "appops set PKG MANAGE_EXTERNAL_STORAGE allow" "cmd appops set PKG MANAGE_EXTERNAL_STORAGE allow" "appops set --uid PKG MANAGE_EXTERNAL_STORAGE allow"; do
             CMD=$(printf '%s' "$form" | sed "s|PKG|$PKG|")
-            OUT=$(adb shell "$CMD" 2>&1 | tr -d '\r')
-            echo "- tried: adb shell $CMD -> ${OUT:-no output}" >> "$R"
+            AO=$(adb shell "$CMD" 2>&1 | tr -d '\r')
+            echo "- tried: adb shell $CMD -> ${AO:-no output}" >> "$R"
           done
-          OUT=$(adb shell pm grant "$PKG" android.permission.MANAGE_EXTERNAL_STORAGE 2>&1 | tr -d '\r')
-          echo "- tried: adb shell pm grant $PKG android.permission.MANAGE_EXTERNAL_STORAGE -> ${OUT:-no output}" >> "$R"
+          AO=$(adb shell pm grant "$PKG" android.permission.MANAGE_EXTERNAL_STORAGE 2>&1 | tr -d '\r' | head -2)
+          echo "- tried: adb shell pm grant $PKG android.permission.MANAGE_EXTERNAL_STORAGE -> ${AO:-no output}" >> "$R"
           echo "- all-files access now reads: $(adb shell appops get "$PKG" MANAGE_EXTERNAL_STORAGE 2>&1 | tr -d '\r')" >> "$R"
 
           # ---- LAUNCH ----
