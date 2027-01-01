@@ -757,8 +757,10 @@ jobs:
                       echo "- map $MAPI ($MNAME): no Launch Game control on the launcher, skipping this map" >> "$R"
                       continue
                     fi
-                    sleep 14
-                    adb shell input tap 1884 240; sleep 9
+                    # the engine takes about 45s from Launch Game to the main menu;
+                    # at 14s every tap landed on the EA splash screen instead
+                    sleep 45
+                    adb shell input tap 1884 240; sleep 12
                     adb shell input tap 1882 528; sleep 14
                     adb shell input tap 1935 525; sleep 10
                     K=0; while [ $K -lt 30 ]; do adb shell input tap 1745 270; sleep 0.35; K=$((K+1)); done
